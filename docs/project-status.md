@@ -11,6 +11,25 @@ that sits in front of any LLM server speaking the OpenAI API.
 
 ## Status
 
+### Client lifecycle and service logs
+
+The release above public base `d586e54` handles failures before and during a
+reply, closes the upstream after a client disconnects, and preserves subsequent
+requests on the same account. Local replay checks run against the real HTTP
+application with a synthetic model and a one-slot upstream. The check also seeds
+three documents, retrieves and reranks them, verifies the returned source, and
+reconciles the exact debit. Run `python tests/client_release.py` to reproduce
+these checks, including whether default logs omit prompt and retrieval text.
+
+Content filtering errors and unavailable classifiers are distinguished for
+callers. The model and executor share the same enabled-tool list. Dispatch
+checks use a substitute executor. Container isolation and the effectiveness of
+arbitrary regular expressions against an unbounded stream remain separate
+deployment questions. An aging waiter gains priority only when a slot becomes
+free. Previously running turns stay in service.
+
+### Earlier measurements
+
 This status describes the code and checks in this checkout. The preceding
 public version, `c47b852`, made seeding visible before acknowledgement and
 reported unsuccessful writes without debiting quota. This release adds web

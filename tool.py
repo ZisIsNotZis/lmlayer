@@ -32,12 +32,48 @@ class Tool(TypedDict):
     function: Function
 
 
+class ToolNotEnabled(Exception):
+    """Raised for a tool name this deployment does not offer.
+
+    A named class rather than `KeyError`: the caller reports the *class* to the
+    model as the reason a tool failed, and `KeyError` would also be what a
+    missing entry in the program table looks like — two different causes, and
+    only one of them is the model's or the caller's mistake.
+    """
+
+
+def toolArgv(tool: str, arg: str) -> list[str]:
+    """The exact argv one tool call runs.
+
+    A `program` string is the interpreter invocation *up to* the place the
+    model's code belongs; the code is appended after it as one more argument.
+    Nothing else is added.
+
+    The previous version appended a hard-coded `-c` as well, on top of program
+    strings that already end in `-c`, so a `python` call ran
+    `ipython -c -c '<code>'`. For an interpreter where `-c` takes its value,
+    that executes the literal text `-c` and never runs the model's code —
+    measured, `python3 -c -c 'print(1)'` is `NameError: name 'c' is not
+    defined`, exit 1 — so the model's code did not run and the failure it saw
+    was about the flag rather than about its own code. (IPython was not
+    available to measure on this host; that is the shape of the defect, not a
+    claim about IPython's exit status.) The `bash` entries happened to survive
+    it, because bash re-reads a second `-c` as an option, which is why a check
+    that only looked for *some* result did not see the defect.
+
+    This is a function rather than an expression inside `doTool` so the argv is
+    something a test can assert directly, instead of a claim about how one
+    interpreter on one host behaves.
+    """
+    return TOOL[tool]['function']['program'].split() + [arg]
+
+
 async def doTool(tool: str, arg: str) -> dict[str, int | str]:
     """Execute a configured tool program with `arg` and capture output.
 
     Returns a dict with keys: `code` (exit code or 'timeout'), `stdout`, and `stderr`.
     """
-    process = await create_subprocess_exec(*TOOL[tool]['function']['program'].split(), '-c', arg, stdout=-1, stderr=-1)
+    process = await create_subprocess_exec(*toolArgv(tool, arg), stdout=-1, stderr=-1)
     assert process.stdout and process.stderr
     try:
         res = await wait_for(process.wait(), 60)

@@ -77,20 +77,41 @@ async def sse(rsp: AsyncIterable) -> AsyncIterable[str]:
 
     Yields server-sent events (SSE) encoded as text frames.
     """
+    failed = False
     try:
         async for i in rsp:
+            # A frame with `finish_reason: error` is this layer reporting that
+            # the turn could not be answered (see `core.failureChunk`). The
+            # sentinel below means "this stream is complete", which is exactly
+            # what a client must not conclude from a failure, so it is withheld.
+            failed = any((j.get('finish_reason') == 'error') for j in i.get('choices') or [])
             yield 'data: '+dumps(i, separators=(',', ':'), ensure_ascii=False)+'\n\n'
     finally:
         # A client that disconnects mid-stream leaves the producer suspended.
         # Closing it here runs its `finally` (upstream slot, model lock, and
         # the budget gate) instead of waiting for garbage collection.
+        #
+        # The timing is worth knowing because it is visible from outside: this
+        # close hands the consumer's `GeneratorExit` to the producer, and the
+        # producer's last `finally` runs when the event loop next resumes it,
+        # not before `aclose()` returns. So for a moment after a disconnect the
+        # upstream body is still open. Measured on the fixture's own clock, that
+        # window is under a millisecond in both phases — a client that read some
+        # deltas and one that left at the headers — and the next caller's first
+        # byte still arrives immediately on a one-slot model. `tests/e2e.py` S13
+        # asserts both; `rc-verify/disconnect4.py` prints the raw numbers. An
+        # earlier probe read this window as a leak because it sampled through
+        # HTTP, whose own latency was larger than the window.
         await rsp.aclose()
+    if failed:
+        # No `[DONE]`: the last frame already said the turn failed, and a
+        # sentinel after it would be read by a strict client as success.
+        return
     # The OpenAI protocol terminates a stream with `data: [DONE]`. The upstream
     # sends it; the proxy used to swallow it, so strict clients and gateways
     # that wait for the sentinel saw a truncated stream. EOF alone is not a
     # terminator for them, even though the Python SDK tolerates it.
     yield 'data: [DONE]\n\n'
-
 
 @app.on_event('startup')
 async def startup():

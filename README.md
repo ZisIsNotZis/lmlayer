@@ -73,6 +73,14 @@ Before the proxy starts a reply, an unreachable model, upstream HTTP error, or a
 
 **One case where a failed turn still costs.** Retrieval runs before the chat call, and its embedding (and rerank) cost is charged when that call completes. If the chat call then fails, the turn returns an error and the balance has still moved by the retrieval cost — there is no refund. So reconcile `quota` against the costs of **answered** turns plus the retrieval cost of any failed ones; in an all-answering deployment the two agree exactly, which is what `tests/e2e_mw.py` checks.
 
+### Replies and disconnects
+
+If the upstream fails before replying, the client receives `502 upstream_unavailable`.
+An interrupted stream reports the error in the event stream and omits `[DONE]`.
+A client disconnect releases the upstream connection and model slot so another
+request can continue. An incomplete answer is neither billed as a completion nor
+saved as a successful exchange.
+
 ### The entry points for retrieval and for the balance
 
 **Retrieval.** It has no endpoint of its own; it is part of a chat turn. Seed data with `POST /v1/embeddings` and a `document` name — that name is what comes back as provenance:
@@ -278,13 +286,23 @@ All settings are environment variables. The complete, commented list lives in [`
 | `DEFAULT_QUOTA` | Credit given to a first-seen user, same units as model cost (default `inf`, i.e. no budget) |
 | `TIME_FAC` | Fraction of a user's scheduling cost surviving one second (default: a 3600 s half-life) |
 | `SAFE_RE`, `SAFE_MODEL` | Regex safety pattern and optional safety-model endpoint |
+| `LOG_BODY` | `markers` (default) logs request shape and response sizes, `full` also logs the bodies, and `off` suppresses per-turn body and summary lines |
 | `TOOL` | Tools exposed to the model (default `python bash`) |
 | `SEARCH_URL` | Endpoint of a search backend; unset means the `search` tool is not offered at all |
 | `SEARCH_KIND` | `searxng` for a self-hosted SearXNG, `generic` for the one-POST contract (default `generic`) |
 | `SEARCH_TOP` | Results returned to the model per search (default `3`) |
 | `PROMPT`, `PROMPT_RAG` | System prompt and RAG prompt template |
 
+Session history uses the configured storage backend. The default service log
+records metadata such as upstream addresses, message counts and roles, while
+keeping prompt and answer text in the session store. Enable `LOG_BODY=full`
+only for local debugging where the conversation can be written to the log.
+
 ## Development
+
+Run `python tests/client_release.py` to check response lifecycle, ordinary
+retrieval and the default log on loopback with a synthetic model. It needs only
+the project's installed requirements.
 
 Run the smoke check — it imports the app and verifies the four named routes without starting a database or contacting a model server:
 

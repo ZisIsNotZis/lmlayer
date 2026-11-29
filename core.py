@@ -9,7 +9,7 @@ from math import isfinite
 from typing import AsyncIterator
 from asyncio import Lock, Semaphore, Task, gather
 from typing import Awaitable
-from httpx import AsyncClient, Headers, HTTPError
+from httpx import AsyncClient, AsyncHTTPTransport, Headers, HTTPError
 from httpx_sse import aconnect_sse
 from re import compile
 from typing import TypedDict, NotRequired, Annotated
@@ -243,7 +243,9 @@ def spawn(coro: Awaitable) -> Task:
     return task
 
 MODEL: dict[str, Model] = loads(getenv('MODEL', '{"qwen":{"cost":0,"instances":{"http://localhost:8080":1}},"qwenEmb":{"cost":0,"instances":{"http://localhost:8081":1},"embedding":true},"qwenRank":{"cost":0,"instances":{"http://localhost:8082":1},"rerank":true}}'))
-print(MODEL)
+# The model map is configuration, not caller data: host names and costs are what an
+# operator needs to check a deployment, and it is printed once, at import.
+print('MODEL:', {name: sorted(cfg['instances']) for name, cfg in MODEL.items()})
 _LOCK = {i: PriorityLock(sum(i for i in j['instances'].values()))for i, j in MODEL.items()}
 _COST = dict[str, tuple[float, float]]()
 _STICK = dict[tuple[str, str, str, str], float]()
@@ -275,14 +277,44 @@ _PROMPT = getenv('PROMPT', 'You are a helpful assistant')
 _PROMPT_RAG = getenv('PROMPT_RAG', "{user}\n\nHere's some possibly related information: {RAG}")
 _PP_FAC = float(getenv('PP_FAC', 1.))
 _TIME_FAC: float = float(getenv('TIME_FAC', .5**(1/3600)))
-CLIENT = AsyncClient(timeout=300)
+# Loopback is always direct. A host that exports `HTTP_PROXY` (common in
+# sandboxes and CI images) otherwise sends `127.0.0.1` and `localhost` through
+# that proxy, so a proxy that is down or that refuses loopback targets makes a
+# local upstream look unreachable — the failure mode is indistinguishable from a
+# wrong `MODEL` host, which is the one thing this layer is supposed to make
+# diagnosable. Remote upstreams still honour the environment's proxy settings.
+_DIRECT = AsyncHTTPTransport()
+CLIENT = AsyncClient(timeout=300, mounts={
+    'http://127.0.0.1': _DIRECT,
+    'http://localhost': _DIRECT,
+    'http://[::1]': _DIRECT,
+})
 _SAFE_RE = compile(getenv('SAFE_RE', '炸弹'))
+# How many trailing characters of a streamed answer are withheld from the
+# client until the answer is complete. A match can only be recognised once it
+# has arrived in full, so the tail always has to wait: with `SAFE_RE='SPLIT beta'`
+# an upstream may send `'SPLIT '` and then `'beta '`, and scrubbing each delta on
+# its own forwards the whole match. The holdback is what makes the streamed scan
+# cumulative, and it is sized from the pattern.
+#
+# The limit worth knowing: the window is a character count, so it covers any
+# pattern whose matches are bounded by `_SAFE_HOLD` characters. A rule that can
+# match an arbitrarily long span (`x+`, `.*`) is not fully covered by a finite
+# window while the answer is still arriving; such a rule should be enforced with
+# `SAFE_MODEL`, which sees the whole accumulated text before each window is
+# released. See *Boundaries* in `docs/project-status.md`.
+_SAFE_HOLD = int(getenv('SAFE_HOLD', '0')) or max(16, len(_SAFE_RE.pattern))
 _SAFE_MODEL = getenv('SAFE_MODEL', '')
 _SAFE_PERIOD = int(getenv('SAFE_PERIOD', 50))
 _CHUNK = int(getenv('CHUNK', 1024))
 _EMBEDDING = int(getenv('EMBEDDING', 5))
 _RERANK = int(getenv('RERANK', 2))
 _TOOL = getenv('TOOL', 'python bash').split()
+# A name in `TOOL` that no program implements. It is dropped rather than
+# raising at request time, but a typo must not silently leave a deployment with
+# fewer tools than the operator believes: say so once, at import.
+if _UNKNOWN := [i for i in _TOOL if i not in TOOL]:
+    print('TOOL names no program implements, ignored:', _UNKNOWN)
 # URL of an OpenAI-compatible rerank-shaped search service, e.g. an instance of
 # `tests/fake_search.py`. Empty (the default) means the `search` tool is not
 # offered to the model at all, so an unconfigured deployment never advertises a
@@ -366,8 +398,16 @@ async def search(query: str, top: int) -> dict:
 
 
 def toolTable() -> dict:
-    """The tools this deployment offers, including `search` when configured."""
-    table = dict(TOOL)
+    """The tools this deployment offers, including `search` when configured.
+
+    `TOOL` is the *only* input to this mapping, and it is the same mapping the
+    loop offers the model and `runTool` authorizes against. Keeping one table
+    is the point: authorization used to read the module-wide `tool.TOOL`
+    instead, so a name the operator had not enabled (and the model had never
+    been offered) still executed, because `tool.TOOL` contains every program.
+    A name that is not in `TOOL` is now neither advertised nor runnable.
+    """
+    table = {name: TOOL[name] for name in _TOOL if name in TOOL}
     if _SEARCH_URL:
         table['search'] = Tool(type='function', function=Function(
             name='search',
@@ -380,8 +420,15 @@ def toolTable() -> dict:
 
 
 async def runTool(name: str, arguments: str) -> str:
-    """Execute a tool call and return the text the model sees as the result."""
-    if name == 'search':
+    """Execute a tool call and return the text the model sees as the result.
+
+    A name this deployment does not offer is refused before anything is
+    spawned. It reaches the model as an ordinary `tool_failed` result (the
+    caller catches the exception), so a model that invents a tool gets an
+    answerable turn rather than a turn that dies or, worse, one that runs a
+    program the operator never enabled.
+    """
+    if name == 'search' and _SEARCH_URL:
         try:
             query = str((loads(arguments) or {}).get('query') or '')
         except (JSONDecodeError, ValueError):
@@ -389,6 +436,8 @@ async def runTool(name: str, arguments: str) -> str:
         if not query:
             return dumps({'query': '', 'results': [], 'sourced': False, 'degraded': True, 'error': 'missing query'}, separators=(',', ':'), ensure_ascii=False)
         return dumps(await search(query, _SEARCH_TOP), separators=(',', ':'), ensure_ascii=False)
+    if name not in toolTable():
+        raise ToolNotEnabled(name)
     return dumps(await doTool(name, **loads(arguments)), separators=(',', ':'), ensure_ascii=False)
 
 
@@ -531,10 +580,10 @@ async def _chat(userId: str, headers: dict[str, str], req: ChatRequest) -> Async
     MODEL[model]['instances'][url] -= 1
     try:
         req['messages'] = [Message(role='system', content=MODEL[model].get('prompt', _PROMPT))] + sum(([Message(role=i.role, content=i.userMsg), Message(role='assistant', content=i.content)]for i in messages), []) + [{'role': 'user', 'content': userMsg}]
-        # `search` is added by `toolTable()` only when `SEARCH_URL` is set, so an
-        # unconfigured deployment never advertises a tool that cannot work.
-        _tools = toolTable()
-        req['tools'] = [*[TOOL[i] for i in _TOOL], *([_tools['search']] if 'search' in _tools else [])]
+        # Exactly what `runTool` will authorize, and nothing else. `search`
+        # appears here only when `SEARCH_URL` is set, so an unconfigured
+        # deployment never advertises a tool that cannot work.
+        req['tools'] = list(toolTable().values())
         while True:
             rsp: ChatResponse = ChatResponse(choices=[])
             # The tool call this iteration asked for. `id` is not optional: a
@@ -548,12 +597,46 @@ async def _chat(userId: str, headers: dict[str, str], req: ChatRequest) -> Async
             # `stop` from an iteration that then asked for a tool) left it with
             # a partial answer and no provenance.
             pending: dict | None = None
-            print(url+'/v1/chat/completions', req)
+            # Set when this iteration could not be read to a finish frame:
+            # a dropped connection, a truncated body, or a refusal raised by
+            # this layer mid-stream. The client already holds a `200` by then,
+            # so it is reported as a terminal frame below rather than by
+            # raising, and the turn is neither charged nor archived.
+            aborted: str | None = None
+            refused = False
+            # What reaches the log by default is the shape of the request, not its
+            # text. The body carries the system prompt and the whole replayed
+            # session, so a verbatim line here would put every caller's
+            # conversation into one file with no retention rule; `LOG_BODY=full`
+            # restores the old verbatim line for local debugging. Either way the
+            # upstream URL and a failure class are logged, which is what an
+            # operator needs to tell "no upstream" from "upstream answered".
+            if logFull():
+                print(url+'/v1/chat/completions', req)
+            elif not logOff():
+                print(url+'/v1/chat/completions', summarize(req))
             if req.get('stream'):
                 message = Message(role='')
                 reasoning_content = ''
                 content = ''
-                task = list[Task]()
+                # How much of `content` has already passed the content rule, and
+                # How much of `content` has already passed the classifier, and
+                # how much of it has been forwarded to the client. The gap
+                # between the two is text that arrived but was not yet cleared;
+                # it is held back rather than streamed and then regretted.
+                checked = 0
+                forwarded = 0
+                # The answer as the upstream sent it. The regex is applied to
+                # this, not to each delta, because a match can be split across
+                # two deltas: with `SAFE_RE='SPLIT beta'` the upstream may send
+                # `'SPLIT '` and then `'beta '`, and scrubbing each delta alone
+                # forwards the whole match to the client. That was a real bypass
+                # of the default rule on the streaming path only — the JSON path
+                # was always correct — and it is why the scan is cumulative.
+                raw = ''
+                # Metering, wherever the upstream put it: on the finish frame or
+                # in a frame of its own after it (`include_usage`).
+                usage: Usage = Usage()
                 async with aconnect_sse(CLIENT, 'POST', url+'/v1/chat/completions', headers=headers, json=req) as sses:
                     # A reachable upstream that fails does not raise here: it
                     # answers with a non-200 status or with a non-event body.
@@ -570,34 +653,165 @@ async def _chat(userId: str, headers: dict[str, str], req: ChatRequest) -> Async
                         # used to yield `200` and then an empty body.
                         raise HTTPError('upstream did not answer with an event stream')
                     if req['messages'][-1]['role'] == 'user':
+                        # From here on the client holds a `200`, so a failure is
+                        # reported as a terminal frame instead of a status code
+                        # (see `failureChunk`). A failure before the first byte
+                        # still reaches the client as the documented 502.
                         yield sses.response.headers
                     try:
                         async for sse in sses.aiter_sse():
                             rsp: ChatResponse = sse.json()
-                            message = rsp['choices'][0]['delta']
-                            reasoning_content += message.get('reasoning_content', '')
-                            content += message.get('content') or ''
-                            if len(content)/_SAFE_PERIOD > len(task):
-                                if _SAFE_RE.findall(content):
-                                    raise HTTPException(422, 'unsafe')
-                                task.append(Task(safeChk(content)))
+                            choice = (rsp.get('choices') or [{}])[0]
+                            message = choice.get('delta') or {}
+                            reasoning_content += message.get('reasoning_content') or ''
+                            piece = message.get('content') or ''
+                            if piece:
+                                raw += piece
+                                content = _SAFE_RE.sub('', raw)
+                                # Two independent gates decide how much of the
+                                # answer the client may see. The regex gate
+                                # withholds `_SAFE_HOLD` trailing characters so a
+                                # match that is still arriving cannot be
+                                # half-sent; the classifier gate withholds
+                                # everything past `checked`.
+                                if _SAFE_MODEL:
+                                    # Ask before releasing anything new. Windows
+                                    # grow by `SAFE_PERIOD` characters so a long
+                                    # answer is not re-classified per token.
+                                    if len(content) - checked >= _SAFE_PERIOD:
+                                        await safeChk(content)
+                                        checked = len(content)
+                                # The cut is taken from the scrubbed text, not
+                                # the raw one. A match that straddles the cut is
+                                # removed from the whole of `content`, and a
+                                # partial match still arriving is left intact at
+                                # its tail — so withholding the last `_SAFE_HOLD`
+                                # characters of the scrubbed text withholds all of
+                                # it, which a cut into the raw text would not.
+                                settled = content[:max(0, len(content) - _SAFE_HOLD)]
+                                clear = min(len(settled), checked) if _SAFE_MODEL else len(settled)
+                                if clear > forwarded:
+                                    # What both gates allow goes out with this
+                                    # frame. With no pattern and no classifier
+                                    # nothing is held back, so this is the
+                                    # upstream's own delta with its own text.
+                                    yield {**rsp, 'choices': [{**choice, 'delta': {**message, 'content': settled[forwarded:clear]}}]}
+                                    forwarded = clear
                             if tool_calls := message.get('tool_calls'):
                                 for piece in tool_calls:
                                     call['id'] = piece.get('id') or call['id']
                                     function = piece.get('function') or {}
                                     call['name'] += function.get('name') or ''
                                     call['arguments'] += function.get('arguments') or ''
-                            for i in task:
-                                if i.done() and i.exception():
-                                    await i
-                            if (rsp.get('choices') or [{}])[0].get('finish_reason'):
+                            if rsp.get('usage'):
+                                # Metering, from whichever frame carried it. The
+                                # `include_usage` convention sends it in its own
+                                # frame with empty `choices`, *after* the finish;
+                                # others put it on the finish frame. It is folded
+                                # onto the finish frame below and this frame is
+                                # not forwarded, so the client sees the counts
+                                # exactly once: a client that sums the `usage` of
+                                # every frame it reads would otherwise count the
+                                # turn twice, and billed-once is not a reason to
+                                # report a number twice.
+                                usage = rsp['usage']
+                            if choice.get('finish_reason'):
                                 pending = rsp
-                            else:
+                            elif rsp.get('usage'):
+                                pass
+                            elif not piece:
+                                # Not content, not a finish, not usage: an empty
+                                # frame is forwarded as it came.
                                 yield rsp
+                            # else: this frame brought text that is held back or
+                            # was folded into the frame above; its own `content`
+                            # is never forwarded as it came.
                     except JSONDecodeError:
-                        pass
-                await gather(*task)
-                print(reasoning_content, content, call['name'], call['arguments'])
+                        # A frame that is not JSON. Upstreams end a stream with
+                        # `data: [DONE]`, which is not JSON and is not an error;
+                        # if a finish frame was already read, this is that
+                        # terminator. If none was, the body stopped mid-frame and
+                        # the turn did not finish, which is reported below.
+                        if pending is None:
+                            aborted = 'DecodingError'
+                    except HTTPException as exc:
+                        # A refusal raised mid-stream is a failure of this turn:
+                        # it gets a terminal frame and the code the JSON
+                        # envelope would have used, never a dropped connection.
+                        aborted = str(exc.detail)
+                        # Only this layer's own content decision is a refusal.
+                        # `safeChk` raises 502 when the classifier itself is
+                        # unusable, and that used to be reported to the caller
+                        # as `content_filter` — telling a user their content was
+                        # rejected when the operator's endpoint was down.
+                        refused = exc.status_code == 422 and str(exc.detail) == 'unsafe'
+                    except Exception as exc:  # noqa: BLE001
+                        # A dropped connection, a reset, or a truncated
+                        # transfer. `httpx` raises out of the iterator; it is an
+                        # upstream failure of this turn and must not look like a
+                        # finished answer.
+                        aborted = type(exc).__name__
+                if aborted is None and pending is not None and content[checked:] and _SAFE_MODEL:
+                    # The trailing window, shorter than `SAFE_PERIOD`, was never
+                    # classified because whole windows are what get checked. It
+                    # was held back for exactly this reason: ask now, before the
+                    # terminal frame exposes the rest.
+                    try:
+                        await safeChk(content)
+                    except HTTPException as exc:
+                        aborted = str(exc.detail)
+                        # Only this layer's own content decision is a refusal.
+                        # `safeChk` raises 502 when the classifier itself is
+                        # unusable, and that used to be reported to the caller
+                        # as `content_filter` — telling a user their content was
+                        # rejected when the operator's endpoint was down.
+                        refused = exc.status_code == 422 and str(exc.detail) == 'unsafe'
+                if logFull():
+                    print(reasoning_content, content, call['name'], call['arguments'])
+                elif not logOff():
+                    print(f"answer: chars={len(content)} reasoning={len(reasoning_content)} "
+                          f"tool={call['name'] or '-'} args={len(call['arguments'])}")
+                if aborted is None and pending is None and not call['name']:
+                    # No frame ever finished the answer. Whether some text or
+                    # usage arrived first is irrelevant to that: a `stop` is the
+                    # upstream's own statement that the answer is complete, and
+                    # inventing one here would turn "the stream stopped" into
+                    # "the answer finished" — and bill for it. So everything
+                    # that was not finished is a failure, including an answer
+                    # that arrived whole followed by silence. A finished tool
+                    # call is left to the loop as before: the call itself
+                    # carries the intent, and the next iteration reads its own
+                    # answer.
+                    aborted = 'IncompleteStream'
+                if aborted is None and pending is not None:
+                    # The upstream finished. Put the metering on the frame the
+                    # client stops at, whichever frame it arrived in, so a
+                    # `usage` reported separately is neither lost nor turned
+                    # into a second terminal chunk.
+                    if usage and not pending.get('usage'):
+                        pending = {**pending, 'usage': usage}
+                    if rsp.get('timings'):
+                        pending = {**pending, 'timings': rsp['timings']}
+                if aborted is None and pending is not None and len(content) > forwarded:
+                    # The turn finished and the tail was classified above: send
+                    # it now, on its own frame, rather than dropping it. A
+                    # client that concatenates deltas ends with the same text
+                    # whether or not a content rule is configured.
+                    yield {'object': 'chat.completion.chunk', 'choices': [{'index': 0, 'delta': {'content': content[forwarded:]}, 'finish_reason': None}]}
+                    forwarded = len(content)
+                if aborted is not None:
+                    # The turn has no answer: whether the bytes were cut off or
+                    # this layer refused them, say so on the wire, do not bill
+                    # it, and do not write it into the session as if the user
+                    # had been answered.
+                    #
+                    # A streamed upstream reports `usage` only in its final
+                    # frame, so a failure mid-answer leaves no token count to
+                    # report: the upstream read the prompt and this layer cannot
+                    # measure how much of the answer it sent. Nothing is charged,
+                    # and the frame carries no invented number for it.
+                    yield failureChunk(aborted, refused)
+                    return
             else:
                 httpRsp = await CLIENT.post(url+'/v1/chat/completions', headers=headers, json=req)
                 # A reachable upstream answering 4xx/5xx is a failure of *this
@@ -615,9 +829,22 @@ async def _chat(userId: str, headers: dict[str, str], req: ChatRequest) -> Async
                     # `200` with a web page or a health document is a `MODEL`
                     # pointed at the wrong service, not an empty answer.
                     raise HTTPException(502, 'upstream response invalid')
-                print(rsp)
+                if logFull():
+                    print(rsp)
+                elif not logOff():
+                    print('answer:', summarize(rsp))
                 reasoning_content = message.get('reasoning_content', '')
+                # Scrubbing the answer means putting the scrubbed text back into
+                # the reply, not only into the copy this layer keeps. The two
+                # used to diverge on a JSON turn: `content` was scrubbed for the
+                # classifier and for history, and `rsp` was then yielded as the
+                # upstream sent it, so the caller received the matched text while
+                # README promised the answer was rewritten. The streamed path had
+                # the same class of bug from the other direction (a match split
+                # across deltas); both are covered by S10 now.
                 content = _SAFE_RE.sub('', message.get('content') or '')
+                if message.get('content') is not None:
+                    message['content'] = content
                 await safeChk(content)
                 if tool_calls := message.get('tool_calls'):
                     call = {
@@ -625,8 +852,11 @@ async def _chat(userId: str, headers: dict[str, str], req: ChatRequest) -> Async
                         'name': tool_calls[0]['function']['name'],
                         'arguments': tool_calls[0]['function']['arguments'],
                     }
-            timings = rsp.get('timings', Timings())
-            usage = rsp.get('usage', Usage())
+            # A streamed turn keeps its metering in `usage`/`pending`, since the
+            # frame that finished the answer need not be the frame that carried
+            # the counts. The JSON path has both on the same object.
+            timings = rsp.get('timings', Timings()) if not req.get('stream') else (pending or {}).get('timings', Timings())
+            usage = usage if req.get('stream') else rsp.get('usage', Usage())
             predicted_n = timings.get('predicted_n', usage.get('completion_tokens', 0))
             prompt_n = timings.get('prompt_n', usage.get('prompt_tokens', usage.get('total_tokens', 0)-predicted_n))
             cost = (prompt_n*_PP_FAC + predicted_n)*MODEL[model].get('cost', 1.)
@@ -637,8 +867,19 @@ async def _chat(userId: str, headers: dict[str, str], req: ChatRequest) -> Async
             if call['name']:
                 try:
                     userMsg = await runTool(call['name'], call['arguments'])
-                except Exception:
-                    userMsg = format_exc()
+                except Exception as exc:  # noqa: BLE001
+                    # A tool that could not run is a result the model must see,
+                    # not an exception that ends the turn: it can answer without
+                    # that tool, and the caller is told in the same shape a
+                    # failed search uses. The detail is the exception's *class*,
+                    # never `format_exc()`: a traceback quotes the host's paths
+                    # and the command line, which is exactly what a tool should
+                    # not hand to a model the caller is talking to.
+                    print('tool failed:', call['name'], type(exc).__name__)
+                    userMsg = dumps(
+                        {'code': 'tool_failed', 'error': type(exc).__name__, 'stdout': '', 'stderr': ''},
+                        separators=(',', ':'),
+                    )
                 if call['name'] == 'search' and not searchInfo:
                     # A search answer is only attributable if the caller can see
                     # where it came from. The tool result is what the model
@@ -737,7 +978,10 @@ async def embedding(userId: str, headers: dict[str, str], req: EmbeddingRequest,
         input = req['input']
         await safeChk(input if isinstance(input, str)else ''.join(input))
         input = req['input'] = list(chunkit(input, req.get('chunk', _CHUNK if add else 99999)))if isinstance(input, str)else input
-        print(url+'/v1/embeddings', req)
+        if logFull():
+            print(url+'/v1/embeddings', req)
+        elif not logOff():
+            print(url+'/v1/embeddings', f"inputs={len(input)} dim={EMBEDDING_DIM} seed={bool(add)}")
         httpRsp = await CLIENT.post(url+'/v1/embeddings', headers=headers, json=req)
         # A `MODEL` entry pointing at something that is not an embedding server
         # is a common misconfiguration: the host answers `200` with a web page
@@ -750,7 +994,10 @@ async def embedding(userId: str, headers: dict[str, str], req: EmbeddingRequest,
             rsp['data'][0]['embedding']
         except (JSONDecodeError, ValueError, KeyError, IndexError, TypeError):
             raise HTTPException(502, 'upstream response invalid')
-        print(rsp)
+        if logFull():
+            print(rsp)
+        elif not logOff():
+            print('embedding answer:', f"vectors={len(rsp['data'])}")
         rsp['model'] = model
         # `EMBEDDING_DIM` sizes the vector column and must equal the upstream's
         # output width. A mismatch used to be silent and paid for: the row was
@@ -812,7 +1059,10 @@ async def rerank(userId: str, headers: dict[str, str], req: RerankRequest) -> tu
     url = max([i for i, j in MODEL[model]['instances'].items()if j], key=lambda i: MODEL[model]['instances'][i])
     MODEL[model]['instances'][url] -= 1
     try:
-        print(url+'/v1/rerank', req)
+        if logFull():
+            print(url+'/v1/rerank', req)
+        elif not logOff():
+            print(url+'/v1/rerank', f"documents={len(req.get('documents') or [])}")
         httpRsp = await CLIENT.post(url+'/v1/rerank', headers=headers, json=req)
         httpRsp.raise_for_status()
         try:
@@ -820,7 +1070,10 @@ async def rerank(userId: str, headers: dict[str, str], req: RerankRequest) -> tu
             rsp['results']
         except (JSONDecodeError, ValueError, KeyError, TypeError):
             raise HTTPException(502, 'upstream response invalid')
-        print(rsp)
+        if logFull():
+            print(rsp)
+        elif not logOff():
+            print('rerank answer:', f"results={len(rsp['results'])}")
         usage = rsp.get('usage', Usage())
         prompt_n = usage.get('prompt_tokens', usage.get('total_tokens', 0))
         cost = prompt_n*_PP_FAC*MODEL[model].get('cost', 1.)
@@ -832,6 +1085,70 @@ async def rerank(userId: str, headers: dict[str, str], req: RerankRequest) -> tu
         _LOCK[model].release()
 
 
+def failureChunk(detail: str, refused: bool = False) -> ChatResponse:
+    """The terminal chunk of a streamed turn that failed after its headers.
+
+    A `200` was already sent, so the status line cannot be taken back. What is
+    still under this layer's control is the last thing the client reads, and
+    the OpenAI chunk schema leaves room: `finish_reason` is an open string, so
+    `error` is carried there and is what a client branches on. It is
+    deliberately not `stop`; a client that only looked at `finish_reason` for
+    `stop` would otherwise hold a partial answer it cannot tell from a complete
+    one. The body carries the same `error` object as the JSON envelope, with
+    the class of the failure and no upstream address or upstream text.
+
+    `refused` distinguishes this layer's own decision (a safety check that
+    fired mid-answer) from an upstream failure: the client needs to know
+    whether retrying could help, and the JSON path already reports the two as
+    `content_filter` and `upstream_unavailable`.
+
+    `cost` is `0.0` because a turn that was not answered is not billed here.
+    An operator still absorbed the upstream read; that is the documented
+    *one case where a failed turn still costs*, and it is not measurable from
+    this side, so no number is invented for it.
+    """
+    return {
+        'object': 'chat.completion.chunk',
+        'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'error'}],
+        'error': {
+            'message': f'stream refused: {detail}' if refused else f'upstream stream failed: {detail}',
+            'type': 'invalid_request_error' if refused else 'api_error',
+            'code': 'content_filter' if refused else 'upstream_unavailable',
+        },
+        'cost': 0.0,
+    }
+
+
 async def safeChk(s: str):
-    if _SAFE_MODEL and not (await CLIENT.post(_SAFE_MODEL, json={'text': s})).json()['safe']:
+    """Ask the optional classifier whether `s` may proceed; raise if not.
+
+    A classifier that is down, answers a non-2xx, or answers a body without a
+    boolean `safe` field is *not* a content refusal. It used to escape as a
+    bare `500 text/plain` (an unhandled `HTTPError`, or a `KeyError` on a body
+    with no `safe`), which reads to a caller as "this layer is broken" and to a
+    user as nothing at all. It is reported as `502 upstream_unavailable`, the
+    same envelope as a chat upstream that fails, so a client retries instead of
+    telling its user their content was rejected.
+    """
+    if not _SAFE_MODEL:
+        return
+    try:
+        httpRsp = await CLIENT.post(_SAFE_MODEL, json={'text': s})
+        httpRsp.raise_for_status()
+        body = httpRsp.json()
+    except (HTTPError, JSONDecodeError, ValueError) as exc:
+        print('safety classifier failed:', type(exc).__name__)
+        raise HTTPException(502, 'upstream response invalid')
+    # A body that is not an object carrying a boolean `safe` is a broken
+    # classifier, not a verdict about this text. It used to escape as a bare
+    # `500` (a `KeyError`/`AttributeError`), and reading it as "not true" would
+    # be worse: a caller would be told its content was rejected while the
+    # operator's endpoint was the thing that failed. The text is still blocked;
+    # it is blocked as an outage, which is what a client should retry.
+    if not isinstance(body, dict) or not isinstance(body.get('safe'), bool):
+        print('safety classifier failed: no boolean `safe` field')
+        raise HTTPException(502, 'upstream response invalid')
+    if body['safe'] is not True:
+        # Only an explicit `false` is a refusal. A classifier that stops
+        # answering at all is handled above and never becomes a pass-through.
         raise HTTPException(422, 'unsafe')
