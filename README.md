@@ -71,6 +71,30 @@ DB=postgresql+asyncpg://root:root@127.0.0.1:5432/postgres \
 uvicorn app:app --host 0.0.0.0 --port 8000
 ```
 
+On first start, `lmlayer` creates the `vector` extension, the tables, and an HNSW index; starting again is a no-op. `EMBEDDING_DIM` fixes both the vector column and the table name (`embedding1024` by default, `embedding64` in the check), so it must not change once data exists.
+
+To verify persistence yourself without Docker, on any machine whose package sources carry PostgreSQL 18 and pgvector:
+
+This recipe uses a **dedicated throwaway instance**, created by the script itself, and is the only supported way to run the persistence check. It is not a recipe for pointing the check at a server you already run.
+
+```bash
+PGTMP=/tmp/lmlayer-pg-check ./tests/pg_temp.sh start   # create + start a new instance
+PGTMP=/tmp/lmlayer-pg-check eval "$(PGTMP=/tmp/lmlayer-pg-check ./tests/pg_temp.sh env)"
+.venv/bin/python tests/e2e_pg.py   # same session and sources survive a restart
+PGTMP=/tmp/lmlayer-pg-check ./tests/pg_temp.sh stop    # stop it; data is kept
+PGTMP=/tmp/lmlayer-pg-check ./tests/pg_temp.sh destroy # delete that instance
+```
+
+`PGTMP` defaults to `/tmp/lmlayer-pg`, so in a shell where you set it once the flags above are unnecessary; they are shown because every subcommand needs the same value. Everything stays on loopback and the script needs `apt-get download` and `dpkg -x` — no install, no service, no password.
+
+**What the directory commands touch.** Only the directory this script created, and that rule covers all three of them. `start` creates `$PGTMP` and writes a marker; `start`, `stop` and `destroy` each refuse a `$PGTMP` that does not exist or lacks that marker, so none of them can adopt, stop or delete a directory you made. The data directory is derived from `$PGTMP` and is not an input, so `stop` cannot be pointed at another cluster's data. `destroy` deletes only after a confirmed shutdown: if `pg_ctl` fails, or the server still answers afterwards, it stops with an error and leaves the directory in place rather than removing files under a running server. If you want to use a PostgreSQL you already run, that is the separate `LMLAYER_PG_BASE` path below, not this script.
+
+**What the check touches.** Each run creates a database of its own (`lmlayer_e2e_<random>`) on the server named by `LMLAYER_PG_BASE`, points the proxy at it, and drops that one database in a `finally`. A failing run cleans up, and so does an interrupted one: `SIGTERM`, `SIGINT` and `SIGHUP` are turned into an exception so the same cleanup runs. A run that cannot clean up at all (`SIGKILL`, power loss) leaves its database behind, named `lmlayer_e2e_*`, and it is left there on purpose: a later run cannot tell an abandoned database from one belonging to a check running in parallel, so it never reclaims anything it did not create. Drop it yourself if you care; `./tests/pg_temp.sh destroy` removes the whole throwaway cluster anyway. The check contains no `DROP TABLE`: emptiness comes from creating the database, and no database that already exists is read, written, or cleaned. It takes no `DB` of yours — `env` deliberately leaves `DB` unset — and the DSN is rewritten with `urlsplit`, so query parameters such as `?ssl=require` are preserved and still point at the new database.
+
+That isolation is why the check is safe to run on a shared PostgreSQL *you control for testing*. It is not a claim that it is safe to point at production: a run still creates and drops a database on that server, and `WITH (FORCE)` ends any other session connected to a database of the same generated name. Use a throwaway instance for the check.
+
+To run the check against a server you already have, set `LMLAYER_PG_BASE` yourself and skip this script; the check still creates and drops only its own database, and never touches anything else on that server.
+
 ### Docker Compose
 
 ```bash
@@ -149,7 +173,9 @@ pip install openai
 python tests/e2e.py            # --verbose also prints the proxy log
 ```
 
-It needs no database, no real model, and no credential, and nothing leaves `127.0.0.1`. It covers an ordinary turn, explicit users and sessions (including forking), retrieval provenance, streaming, fair queueing under concurrency, and the quota boundary both sequentially and under load. The PostgreSQL backend is not exercised by it. A pass is one piece of evidence, not a guarantee: the boundaries listed in [`docs/project-status.md`](docs/project-status.md) still apply.
+It needs no database, no real model, and no credential, and nothing leaves `127.0.0.1`. It covers an ordinary turn, explicit users and sessions (including forking), retrieval provenance, streaming, fair queueing under concurrency, and the quota boundary both sequentially and under load. It runs on the in-memory backend, so it says nothing about `db/pg.py`.
+
+`tests/e2e_pg.py` covers the PostgreSQL backend: it creates a throwaway database on the server, starts the proxy against it, stops it, starts it again, and asserts that the same explicit session and the same retrieval sources come back; then it drops that database. Nothing it does can reach an existing database or table. It needs a real cluster — see [Persistent storage](#persistent-storage) for the one-command way to get a throwaway one. A pass is one piece of evidence, not a guarantee: the boundaries listed in [`docs/project-status.md`](docs/project-status.md) still apply.
 
 The codebase is plain Python with no build step. `docker-compose.yml` provides a local pgvector + service stack, and [`docs/project-status.md`](docs/project-status.md) records the current implementation status and known boundaries.
 
@@ -174,7 +200,7 @@ Issues and pull requests are welcome. Keep changes focused, run the smoke check 
 
 - [ ] Web search tool integration
 - [ ] End-to-end tests for the safety pipeline (the safety paths have no end-to-end test yet; retrieval does, in `tests/e2e.py`)
-- [ ] PostgreSQL/pgvector backend in the end-to-end check; it is currently only exercised by reading the code
+- [x] PostgreSQL/pgvector backend in an end-to-end check (`tests/e2e_pg.py`, needs a real cluster; one version pair is covered)
 - [ ] Sticky session routing — `_STICK` is declared and read, but nothing ever writes to it
 - [ ] Safety checks on tool arguments and tool output
 - [ ] Clarify the `python`/`bash` versus `docker/python`/`docker/bash` naming so the isolation mode is explicit

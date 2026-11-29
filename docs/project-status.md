@@ -20,7 +20,8 @@ backend and a deterministic fake upstream:
 | Check | What it shows | Last run |
 | --- | --- | --- |
 | `python tests/smoke_import.py` | the app imports and the four named routes exist | 2026-11-29, exit 0 |
-| `python tests/e2e.py` | the scenarios below, through the official `openai` client | 2026-11-29, `ALL PASS`, twice back to back |
+| `python tests/e2e.py` | the scenarios below, through the official `openai` client | 2026-11-29, `ALL PASS` (16 assertions); repeat attempts were cut short by the host's task ceiling, see Boundaries |
+| `python tests/e2e_pg.py` | the same explicit session and retrieval sources survive a proxy restart, on real PostgreSQL 18.6 + pgvector 0.8.7 | 2026-11-29, `ALL PASS` |
 
 What the change set fixes, each with the observation that motivated it:
 
@@ -169,13 +170,68 @@ deterministic fake upstream and no credential:
 
 Not proven by the checks above:
 
-- **The PostgreSQL/pgvector backend has not been executed.** No database was
-  available offline; `db/pg.py` is reasoned about, not run. The in-memory
-  backend is what `tests/e2e.py` uses, and it is also the documented default
-  without `DB`. In particular the `init()` index fix — naming
-  `embedding{EMBEDDING_DIM}` instead of a nonexistent `embedding` table, and
-  `IF NOT EXISTS` for restart idempotence — is unproven; treat the first real
-  start as its test.
+- **The PostgreSQL/pgvector backend is now executed, on one specific pair.**
+  `tests/e2e_pg.py` passed against PostgreSQL 18.6 with pgvector 0.8.7,
+  provisioned unprivileged by `tests/pg_temp.sh`, from an empty
+  `$PGTMP`/`PGPORT` — the path the README documents, run exactly as written.
+  The check writes only into a database it creates for the run
+  (`lmlayer_e2e_<random>`) and drops that one at the end; no statement in it
+  drops a table, so emptiness comes from creation and nothing that exists
+  beforehand is touched. Measured: with a bystander database holding `message`,
+  `"user"` and `embedding64` rows, a full run passed and the rows were
+  unchanged afterwards. A run forced to fail after creating its database still
+  dropped it; a run killed with `SIGTERM` dropped it too, through an installed
+  signal handler. A failed `DROP` is reported as `WARN` with the exact name
+  rather than as a passing line.
+
+  A run that cannot clean up at all (`SIGKILL`, power loss) leaves its database
+  behind, and that is deliberate: no later run reclaims it. A `lmlayer_e2e_*`
+  name does not distinguish an abandoned database from one belonging to a check
+  running in parallel, so a sweep would delete a live run's state. The leftover
+  stays visible by name for an operator to confirm and remove, and
+  `pg_temp.sh destroy` removes the whole throwaway cluster.
+
+  Directory ownership is a property of creation and applies to every
+  subcommand. `start` creates `$PGTMP` and writes a marker; `start`, `stop` and
+  `destroy` all refuse a `$PGTMP` that does not exist or lacks that marker, so
+  none of them can act on a cluster this script did not make. `PGDATA` is
+  derived from `$PGTMP` rather than accepted as input, so `stop` cannot be
+  aimed at another cluster's data directory. To use a PostgreSQL you already
+  run, `LMLAYER_PG_BASE` is the separate path: the check then creates and drops
+  only its own database there and touches no directory. `start` additionally
+  refuses a port held by a server it did not launch. `destroy` deletes only
+  after a confirmed shutdown: a failing `pg_ctl`, a pid file naming another
+  port, or a server that still answers aborts the deletion and leaves the
+  directory in place, so files are never removed under a running server.
+
+  Every refusal was exercised: a pre-existing directory containing an
+  unrelated file survived both a refused `start` and a refused `destroy`; an
+  external `PGDATA` was ignored and the owner's live cluster stayed up; a
+  `stop` against a nonexistent or unowned directory exited 1.
+
+  What the check covers: a fresh database, `init()` restart idempotence, one
+  HNSW index, persisted history across a proxy restart, pgvector retrieval
+  returning exact indexed passages with the nearest passage determined by a
+  query that actually overlaps it, session isolation, and a persisted quota
+  balance. The retrieval assertion has a negative control: changing the query
+  to match a different seeded document makes the check fail, so it is not
+  satisfied by an arbitrary tie (the earlier query shared no token with any
+  document, every score was `0.0`, and row order decided the answer).
+
+  Not covered: other PostgreSQL or pgvector versions, other `EMBEDDING_DIM`
+  values, pgvector on a large table (index quality and recall), concurrent
+  writers across processes, and anything about migration from an existing
+  schema.
+- **The Postgres backend had three defects that only a real server exposed.**
+  All are fixed, and each was found by execution, not reading: invalid index
+  DDL (`CREATE INDEX IF NOT EXISTS` without an index name), `getUser`
+  returning a not-found default that already carried the id (so `ensureUser`
+  never created the row and a brand-new user got `402` on their first turn),
+  and `expire_on_commit` expiring the returned `User` (`DetachedInstanceError`
+  → `500` on the first metered turn). A fourth, the `<#>` comparison failing
+  to resolve against a bound parameter, is why `queryEmbeddings` now issues an
+  explicit statement. The in-memory backend cannot exhibit any of them, which
+  is the point: a default check proves nothing about `db/pg.py`.
 - **Quota is a spend brake, not a hard cap.** Admission reads the balance left
   by completed requests. For a user with a finite quota, turns are serialized
   (`budgetGate`), so the boundary no longer depends on how the caller times its
@@ -198,10 +254,19 @@ Not proven by the checks above:
 - **The safety pipeline has no end-to-end test.** `safeChk`, `SAFE_MODEL`, and
   the streaming regex path are not driven by `tests/e2e.py`; `SAFE_RE` itself
   only does literal matching and rewrite. `tests/e2e.py` sets neither variable.
-- **The check depends on timing.** Concurrency and queue-order scenarios use
-  small sleeps; they pass repeatedly here but are not immune to a loaded
-  machine. The concurrency scenario asserts overlap actually happened before
-  trusting its own result.
+- **The check depends on timing and on host resources.** Concurrency and
+  queue-order scenarios use small sleeps, so a loaded machine can perturb
+  them; the concurrency scenario asserts overlap actually happened before
+  trusting its own result. `tests/e2e.py` also starts several `uvicorn`
+  processes and threads per run, so it needs a few hundred tasks of headroom:
+  on the machine used here the two outcomes were separated by measurement:
+  with the shared cgroup at 494 of 512 tasks the run died with `fork` →
+  `BlockingIOError: [Errno 11]` / `SIGABRT` before the fake upstream answered,
+  and even the invoking shell could not fork; with the same tree at 166 tasks
+  the same command passed all 16 assertions. That is the host, not the proxy.
+  A machine this close to its task ceiling is not a useful place to judge
+  timing-sensitive checks, which is why the table records one clean pass and
+  why the failure is described here rather than hidden.
 - Tool execution is not isolated by the code. The default `python`/`bash` run
   inside `docker run --rm ipython/ipython`; `docker/python` and `docker/bash`
   run directly in the service's own environment. Isolation depends on the
@@ -215,10 +280,14 @@ The project is licensed AGPL-3.0.
 
 ## Next steps
 
-- Run the same checks against a real PostgreSQL + pgvector instance and record
-  the result.
-- Reserve in-flight cost at admission if a hard quota cap is required, and
-  decide the multi-worker accounting story.
+- Run `tests/e2e_pg.py` against the PostgreSQL/pgvector versions you deploy,
+  not only the 18.6/0.8.7 pair used here, and against an existing database with
+  data rather than an empty one.
+- Multi-worker deployments: accounting, the budget gate, and the usage readout
+  are all in-process, so a `gunicorn` worker count above one, or more than one
+  replica, needs a database-side conditional update. Quota is also a spend
+  brake rather than a hard cap; reserving in-flight cost at admission is the
+  change a unit-accurate cap would need.
 - End-to-end tests for the safety pipeline.
 - Sticky session routing.
 - Safety checks on tool arguments and tool output.

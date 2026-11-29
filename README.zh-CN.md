@@ -71,6 +71,30 @@ DB=postgresql+asyncpg://root:root@127.0.0.1:5432/postgres \
 uvicorn app:app --host 0.0.0.0 --port 8000
 ```
 
+首次启动时 `lmlayer` 会创建 `vector` 扩展、建表并建 HNSW 索引，之后再次启动是幂等的。`EMBEDDING_DIM` 同时决定向量列宽和表名（默认 `embedding1024`，检查里用 `embedding64`），一旦有数据就不要改。
+
+没有 Docker 也能自己验证持久化——只要软件源里有 PostgreSQL 18 和 pgvector：
+
+这套流程使用**由脚本新建的专用临时实例**，也是运行持久化检查的唯一推荐方式。它不是「把检查指向你已有实例」的做法。
+
+```bash
+PGTMP=/tmp/lmlayer-pg-check ./tests/pg_temp.sh start   # 新建并启动一个实例
+PGTMP=/tmp/lmlayer-pg-check eval "$(PGTMP=/tmp/lmlayer-pg-check ./tests/pg_temp.sh env)"
+.venv/bin/python tests/e2e_pg.py   # 重启代理后同一会话与检索来源仍然可用
+PGTMP=/tmp/lmlayer-pg-check ./tests/pg_temp.sh stop    # 停止，数据保留
+PGTMP=/tmp/lmlayer-pg-check ./tests/pg_temp.sh destroy # 删除这个实例
+```
+
+`PGTMP` 默认是 `/tmp/lmlayer-pg`，所以如果你在 shell 里统一设置一次，上面的前缀可以省略；这里写出来是因为每个子命令都必须用同一个值。流量只走回环地址，脚本只用 `apt-get download` 和 `dpkg -x`（不安装、不起服务、不要密码）。
+
+**目录命令会碰什么。** 只碰脚本自己创建的目录，这条规则适用于三个子命令。`start` 负责创建 `$PGTMP` 并写入标记；`start`、`stop`、`destroy` 都拒绝不存在或没有该标记的 `$PGTMP`，因此都不会接管、停止或删除你自建的目录。数据目录由 `$PGTMP` 推导、不接受外部输入，所以 `stop` 无法被指向别的实例的数据目录。`destroy` 只在对停机有确认之后才删：如果 `pg_ctl` 失败，或之后服务仍有响应，它会报错退出并保留目录，而不是在运行中的服务下面删文件。要使用你已经在跑的 PostgreSQL，走下面的 `LMLAYER_PG_BASE` 路径，而不是这个脚本。
+
+**检查会碰什么。** 每次运行都会在 `LMLAYER_PG_BASE` 指向的实例上新建一个自己的库（`lmlayer_e2e_<随机后缀>`），让代理连它，并在 `finally` 里只删这一个库。失败的一轮会收尾，被中断的一轮也会：`SIGTERM`、`SIGINT`、`SIGHUP` 会被转成异常，从而走同一套清理。完全来不及清理的情况（`SIGKILL`、断电）会留下一个名为 `lmlayer_e2e_*` 的库，且故意保留：后续运行无法区分「废弃的库」和「并行复验正在用的库」，因此绝不回收不是自己创建的库。需要的话请自行删除；`./tests/pg_temp.sh destroy` 本来就会删掉整个临时实例。检查里没有 `DROP TABLE`：空库来自「新建」，运行前已存在的库不会被读、写或清理。它不接受你传入的 `DB`——`env` 故意不导出 `DB`；DSN 用 `urlsplit` 重写，因此 `?ssl=require` 这类参数会保留，并且仍然指向新库。
+
+正因为这种隔离，它可以安全地跑在你为测试而控制的共享 PostgreSQL 上。但这不等于「可以指向生产库」：一轮运行仍会在那台实例上建库、删库，`WITH (FORCE)` 还会断开恰好连着同名库的其它会话。检查请用临时实例。
+
+要在已有实例上跑检查，自己设置 `LMLAYER_PG_BASE` 并跳过这个脚本；检查仍然只建、只删自己的库，不会碰那台实例上的其它东西。
+
 ### Docker Compose
 
 ```bash
@@ -149,7 +173,9 @@ pip install openai
 python tests/e2e.py            # 加 --verbose 会输出代理日志
 ```
 
-它不需要数据库、真实模型或凭据，所有流量都不离开 `127.0.0.1`。覆盖：一次普通对话、显式用户与会话（含会话分叉）、检索来源、流式输出、并发下的公平排队，以及串行与并发两种情形下的配额边界。PostgreSQL 后端不在它的覆盖范围内。通过只是一项证据，不是保证：[`docs/project-status.md`](docs/project-status.md) 里列的边界依然成立。
+它不需要数据库、真实模型或凭据，所有流量都不离开 `127.0.0.1`。覆盖：一次普通对话、显式用户与会话（含会话分叉）、检索来源、流式输出、并发下的公平排队，以及串行与并发两种情形下的配额边界。它跑在内存后端上，因此不能说明 `db/pg.py` 的任何事情。
+
+`tests/e2e_pg.py` 覆盖 PostgreSQL 后端：在实例上新建一个一次性数据库，让代理连它，先启动、停掉、再启动，断言同一显式会话和同一批检索来源仍然回来，最后只删这个库。它碰不到任何已有的库或表。它需要一个真实实例——见上文「使用持久化存储」里的一行命令。通过只是一项证据，不是保证：[`docs/project-status.md`](docs/project-status.md) 里列的边界依然成立。
 
 项目是纯 Python，没有构建步骤。`docker-compose.yml` 提供本地 pgvector + 服务的组合，[`docs/project-status.md`](docs/project-status.md) 记录了当前实现状态和已知边界。
 
@@ -174,7 +200,7 @@ python tests/e2e.py            # 加 --verbose 会输出代理日志
 
 - [ ] 联网搜索工具
 - [ ] 安全流水线的端到端测试（检索已有 `tests/e2e.py` 覆盖）
-- [ ] 在端到端检查里覆盖 PostgreSQL/pgvector 后端（目前只经过代码阅读）
+- [x] 在端到端检查里覆盖 PostgreSQL/pgvector 后端（`tests/e2e_pg.py`，需要真实实例；只覆盖了一组版本）
 - [ ] 粘性会话路由——`_STICK` 只有读取，没有任何地方写入
 - [ ] 对工具参数与工具输出做安全校验
 - [ ] 理清 `python`/`bash` 与 `docker/python`/`docker/bash` 的命名，让隔离模式一眼可辨

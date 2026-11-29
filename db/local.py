@@ -18,7 +18,12 @@ async def init():
 
 
 async def getUser(id: str) -> User:
-    """Return the `User` for `id` or a default user with zero quota."""
+    """Return the `User` for `id`, or a default with zero quota and no id.
+
+    The absent id is the load-bearing part of the contract: `ensureUser` uses
+    `not user.id` to mean "no stored record yet". Both backends must return
+    the same sentinel; `db/pg.py` used to set the id on its not-found default.
+    """
     return _USER.get(id, User(quota=0))
 
 
