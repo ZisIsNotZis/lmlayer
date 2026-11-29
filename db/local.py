@@ -27,9 +27,25 @@ async def getUser(id: str) -> User:
     return _USER.get(id, User(quota=0))
 
 
-async def setUser(user: User) -> None:
-    """Persist `user` in the in-memory store."""
-    _USER[user.id] = user
+async def createUserIfAbsent(userId: str, quota: float) -> None:
+    """Create the user if absent. Single-process backend: nothing races it."""
+    _USER.setdefault(userId, User(id=userId, quota=quota))
+
+
+async def debitQuota(userId: str, cost: float, defaultQuota: float) -> float:
+    """Subtract `cost` from `userId`'s quota; return the new balance.
+
+    Same contract as `db/pg.py`: the caller passes the cost of a completed
+    turn and the balance a new user starts from, and gets back the balance
+    after the debit. This backend is per process, so a plain dictionary write
+    is already serialized by the event loop; the shape is kept identical so
+    `core.charge` does not branch on which backend is loaded.
+    """
+    user = _USER.get(userId)
+    if user is None:
+        user = _USER[userId] = User(id=userId, quota=defaultQuota)
+    user.quota -= cost
+    return user.quota
 
 
 async def getMessages(user: str, session: str) -> list[DbMessage]:

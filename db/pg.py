@@ -19,14 +19,26 @@ _ENGINE = create_async_engine(environ['DB'])
 # the `User` itself, so both fail — a `500` on the first metered turn, visible
 # only against a real PostgreSQL.
 _MAKER = async_sessionmaker(_ENGINE, expire_on_commit=False)
+# Arbitrary constant: one lock serializing schema creation across processes.
+_INIT_LOCK_KEY = 0x2A1_5C4E
 
 
 async def init():
     """Initialize Postgres schema and required extensions/indexes.
 
     Ensures pgvector extension is available and creates tables and HNSW index used for nearest-neighbor searches.
+
+    Every worker process runs this at startup, so the DDL has to be safe when
+    several run it at once. `IF NOT EXISTS` is not enough: measured with two
+    `gunicorn` workers on one fresh database, both executed
+    `CREATE EXTENSION IF NOT EXISTS vector` and the loser failed with
+    `duplicate key value violates unique constraint "pg_extension_name_index"`,
+    which aborts worker startup and takes the whole master down. A PostgreSQL
+    advisory lock held for the whole block serializes the check-and-create
+    across processes, which is what `IF NOT EXISTS` alone cannot do.
     """
     async with _ENGINE.begin() as connection:
+        await connection.exec_driver_sql(f'SELECT pg_advisory_xact_lock({_INIT_LOCK_KEY});')
         await connection.exec_driver_sql('CREATE EXTENSION IF NOT EXISTS vector;')
         await connection.run_sync(Base.metadata.create_all)
         # The table is `embedding{EMBEDDING_DIM}` (`embedding64` in the e2e
@@ -66,9 +78,76 @@ async def getUser(id: str) -> User:
         return (await session.scalars(select(User).where(User.id == id))).first() or User(quota=0)
 
 
-def setUser(user: User) -> Coroutine:
-    """Return a coroutine that will persist `user` when executed by the event loop."""
-    return _set(user)
+async def createUserIfAbsent(userId: str, quota: float) -> None:
+    """Create the user row if it does not exist; safe to race.
+
+    `ensureUser` checks for a row and then inserts one, which is a
+    read-then-write race between *processes*: the per-user lock that makes it
+    safe within one event loop does not span workers. Measured with two
+    `gunicorn` workers and one PostgreSQL, two first requests from the same new
+    user produced `duplicate key value violates unique constraint
+    "user_pkey"`, which surfaced as a 500 and killed the request. `ON CONFLICT
+    DO NOTHING` makes creation idempotent, so the loser of the race simply
+    finds the winner's row on its next read.
+    """
+    async with _MAKER() as session:
+        async with session.begin():
+            # `create_at`/`update_at` are ORM-side `default=func.now()`, which
+            # a raw INSERT does not run, so they are supplied here. Without
+            # them PostgreSQL rejects the row with a NOT NULL violation and
+            # every first request for a user fails.
+            await session.execute(
+                text(
+                    'INSERT INTO "user" (id, quota, create_at, update_at) '
+                    'VALUES (:id, :quota, now(), now()) '
+                    'ON CONFLICT (id) DO NOTHING'
+                ),
+                {'id': userId, 'quota': quota},
+            )
+
+
+async def debitQuota(userId: str, cost: float, defaultQuota: float) -> float:
+    """Subtract `cost` from `userId`'s quota in one statement; return the new balance.
+
+    `charge()` in `core.py` used to read the row, subtract, and write it back.
+    That read-modify-write is safe inside one event loop (where a per-user lock
+    serializes it) but not across processes: with two workers, two turns can
+    both read the same balance and the later `UPDATE` erases the earlier debit.
+    Measured on two `gunicorn` workers over one PostgreSQL, the gap between the
+    cost admitted turns reported and the balance the database actually moved
+    was 0 to +88 units in different runs - money the deployment never
+    collected.
+
+    A single `UPDATE ... SET quota = quota - :cost RETURNING quota` has no
+    read-modify-write window: PostgreSQL serializes the row update itself, so
+    concurrent debits from any number of processes each apply exactly once.
+    The `INSERT ... ON CONFLICT` step keeps a first debit working for a caller
+    whose row does not exist yet (admission normally creates it first, but a
+    debit must never be silently dropped for lack of a row).
+
+    `defaultQuota` is the balance a new row starts from, so a first debit on an
+    unseen user gives the same result as `ensureUser` followed by `charge`.
+    """
+    async with _MAKER() as session:
+        async with session.begin():
+            await session.execute(
+                text(
+                    'INSERT INTO "user" (id, quota, create_at, update_at) '
+                    'VALUES (:id, :default, now(), now()) '
+                    'ON CONFLICT (id) DO NOTHING'
+                ),
+                {'id': userId, 'default': defaultQuota},
+            )
+            balance = (
+                await session.execute(
+                    text(
+                        'UPDATE "user" SET quota = quota - :cost, update_at = now() '
+                        'WHERE id = :id RETURNING quota'
+                    ),
+                    {'id': userId, 'cost': cost},
+                )
+            ).scalar_one()
+        return float(balance)
 
 
 async def getMessages(user: str, sessionId: str) -> list[DbMessage]:

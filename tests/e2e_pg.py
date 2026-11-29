@@ -15,7 +15,9 @@ column and an HNSW index, and `init()` is DDL. Provision one with
 
 What it touches is its own: every run creates a database named
 `lmlayer_e2e_<random>` on the server `LMLAYER_PG_BASE` names, points the proxy
-at that database, and drops that one database at the end. Emptiness is
+at that database, and drops that one database at the end. The DSN is never
+printed: a log line names the host and port, and an invalid DSN is rejected
+without being echoed, because a DSN may carry a password. Emptiness is
 therefore a property of creation, not of deletion - no statement in this file
 drops a table and nothing that exists before the run is modified. The name is
 checked (it must start with the prefix and contain no `/`, `"` or `;`) so the
@@ -208,17 +210,43 @@ def run_database_name() -> str:
     return DB_PREFIX + f"{os.getpid()}_{int(time.time())}_{os.urandom(3).hex()}"
 
 
+def describe_target(dsn: str) -> str:
+    """What a log line may say about a DSN: the host, never the credentials.
+
+    `urlsplit(dsn).netloc` includes `user:password`, so printing it wrote the
+    operator's password into the check's log and the transcript of whoever ran
+    it. Only the host and port are needed to know which server was touched; a
+    unix-socket DSN has no host at all and is reported as such rather than
+    falling back to a value that might carry credentials.
+    """
+    s = urlsplit(dsn)
+    if s.hostname is None:
+        return "local socket"
+    try:
+        port = s.port
+    except ValueError:
+        # A malformed port must not turn a log line into a traceback.
+        return s.hostname
+    return f"{s.hostname}:{port}" if port else s.hostname
+
+
 def server_dsn() -> str:
-    """The DSN used only to create and drop this run's own database."""
+    """The DSN used only to create and drop this run's own database.
+
+    Never echoed: the value may carry a password, and a failure message is
+    written to a log. `describe_target` is what a message may include.
+    """
     base = os.environ.get("LMLAYER_PG_BASE")
     if not base:
         fail(
             "LMLAYER_PG_BASE is not set, so there is no server to create a database on.\n"
             "  Run:  ./tests/pg_temp.sh start && eval \"$(./tests/pg_temp.sh env)\"\n"
-            "  Or set it yourself:  export LMLAYER_PG_BASE=postgresql+asyncpg://user@host:5432/postgres"
+            "  Or set it yourself:  export LMLAYER_PG_BASE=postgresql+asyncpg://user:password@host:5432/postgres"
         )
-    if "postgresql" not in base:
-        fail(f"LMLAYER_PG_BASE does not look like PostgreSQL: {base!r}")
+    if not urlsplit(base).scheme.startswith("postgresql"):
+        # The rejected value is not repeated: it is the thing that may contain
+        # a credential, and only its target is diagnostic.
+        fail(f"LMLAYER_PG_BASE is not a PostgreSQL DSN (target {describe_target(base)!r})")
     return base
 
 
@@ -230,7 +258,7 @@ def dsn_for(base: str, database: str) -> str:
     """
     s = urlsplit(base)
     if not s.scheme.startswith("postgresql"):
-        fail(f"LMLAYER_PG_BASE is not a PostgreSQL DSN: {base!r}")
+        fail(f"LMLAYER_PG_BASE is not a PostgreSQL DSN (target {describe_target(base)!r})")
     return urlunsplit((s.scheme, s.netloc, f"/{database}", s.query, s.fragment))
 
 
@@ -290,9 +318,10 @@ def main() -> int:
         # imports `db.pg`.
         os.environ["DB"] = dsn_for(base, run_db)
         if database_of(os.environ["DB"]) != run_db:
-            fail(f"the run DSN does not name the new database: {os.environ['DB']!r}")
+            # Not the DSN itself: it carries the connection password.
+            fail(f"the run DSN names {database_of(os.environ['DB'])!r}, not {run_db!r}")
         print(
-            f"     target host {urlsplit(os.environ['DB']).netloc} -> database {run_db!r}"
+            f"     target {describe_target(os.environ['DB'])} -> database {run_db!r}"
             f"  EMBEDDING_DIM={DIM}"
             f"\n     created for this run; it will be dropped at the end"
         )

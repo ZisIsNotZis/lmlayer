@@ -172,27 +172,32 @@ async def ensureUser(userId: str) -> User:
     async with userLock(userId):
         user = await getUser(userId)
         if not user.id:
-            user.id = userId
-            user.quota = _DEFAULT_QUOTA
-            await setUser(user)
+            # The lock only spans this event loop. Two processes can reach
+            # here for the same new user at once, so creation happens in the
+            # backend with an insert that tolerates losing the race; then read
+            # back whichever row won.
+            await createUserIfAbsent(userId, _DEFAULT_QUOTA)
+            user = await getUser(userId)
         return user
 
 
 async def charge(userId: str, cost: float) -> float:
-    """Debit `cost` from the stored balance atomically; return the new balance.
+    """Debit `cost` from the stored balance; return the balance after it.
 
-    Re-reads the user inside the per-user lock instead of trusting the copy
-    that entered `chat`, so concurrent turns cannot overwrite each other's
-    debit.
+    The debit is a single conditional update in the storage backend
+    (`debitQuota`), not a read-modify-write here. That is what makes one
+    completed turn cost exactly one debit no matter how many worker processes
+    are serving the same user: a read under a lock and a later write is only
+    atomic within one event loop, and with two workers the later write used to
+    erase the earlier debit (measured: 0 to +88 units of reported cost never
+    reaching the balance).
+
+    The per-user lock is still taken, because it also serializes admission
+    against a debit inside one process, and because the in-memory backend's
+    debit reads and writes the same `User` object it hands to `/v1/usage`.
     """
     async with userLock(userId):
-        user = await getUser(userId)
-        if not user.id:
-            user.id = userId
-            user.quota = _DEFAULT_QUOTA
-        user.quota -= cost
-        await setUser(user)
-        return user.quota
+        return await debitQuota(userId, cost, _DEFAULT_QUOTA)
 
 
 async def peekQuota(userId: str) -> float:

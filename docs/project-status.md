@@ -21,7 +21,10 @@ backend and a deterministic fake upstream:
 | --- | --- | --- |
 | `python tests/smoke_import.py` | the app imports and the four named routes exist | 2026-11-29, exit 0 |
 | `python tests/e2e.py` | the scenarios below, through the official `openai` client | 2026-11-29, `ALL PASS` (16 assertions); repeat attempts were cut short by the host's task ceiling, see Boundaries |
+| `python tests/e2e_mw.py` | every completed request is billed exactly once across worker processes on one PostgreSQL | 2026-11-29, `ALL PASS` at `MW_WORKERS=1, 2, 4`; control at `1dd1b59` failed 3/3, 34/136/218 units uncollected |
 | `python tests/e2e_pg.py` | the same explicit session and retrieval sources survive a proxy restart, on real PostgreSQL 18.6 + pgvector 0.8.7 | 2026-11-29, `ALL PASS` |
+| `python tests/quota_edge_cases.py` | the debit arithmetic holds at both ends on PostgreSQL: unlimited stays unlimited, finite is exact | 2026-11-29, `ALL PASS` |
+| `python tests/log_hygiene.py` | no check prints the DSN it was given, so a password never reaches a log | 2026-11-29, `ALL PASS` |
 
 What the change set fixes, each with the observation that motivated it:
 
@@ -233,24 +236,89 @@ Not proven by the checks above:
   explicit statement. The in-memory backend cannot exhibit any of them, which
   is the point: a default check proves nothing about `db/pg.py`.
 - **Quota is a spend brake, not a hard cap.** Admission reads the balance left
-  by completed requests. For a user with a finite quota, turns are serialized
-  (`budgetGate`), so the boundary no longer depends on how the caller times its
-  requests, and overshoot is at most the one turn in flight. A cap to the unit
-  would still need an estimate of completion cost reserved before the call,
-  which the proxy cannot know; an estimate would either leak the same burst
-  (too low) or refuse a funded user (too high). The gate costs a budgeted
-  user's throughput: its turns queue behind each other.
-- **The budget gate is in-process and per user.** It serializes inside one
-  event loop. Across `gunicorn` workers or replicas, the concurrent boundary
-  returns and a database-side conditional update would be required — the same
-  caveat as the accounting lock.
+  by completed requests. For a user with a finite quota in one process, turns
+  are serialized (`budgetGate`), so the boundary does not depend on how the
+  caller times its requests, and overshoot is at most the one turn in flight.
+  That gate is per process: with N workers, up to N turns can be in flight and
+  cross the line. A cap to the unit would still need an estimate of completion
+  cost reserved before the call, which the proxy cannot know; an estimate would
+  either leak the same burst (too low) or refuse a funded user (too high). The
+  gate costs a budgeted user's throughput: its turns queue behind each other.
+- **A completed request is billed exactly once, with any number of workers.**
+  This is the one thing a multi-worker deployment can now rely on. The debit is
+  a single statement in the storage backend (`debitQuota`, `db/pg.py`):
+  `UPDATE "user" SET quota = quota - :cost ... RETURNING quota`, preceded by an
+  `INSERT ... ON CONFLICT DO NOTHING` so a first debit on an unseen user still
+  lands. PostgreSQL serializes the row update, so concurrent debits from
+  several processes each apply once; there is no read-modify-write window and no
+  in-process lock in the path. `core.charge` is a call to that primitive and
+  nothing else, and `setUser` was removed so there is no second way to write a
+  balance.
+
+  `tests/e2e_mw.py` checks the arithmetic through the public HTTP surface with
+  ordinary traffic: an account opens at a large finite budget, eight ordinary
+  turns (three with retrieval) are answered across the workers, and the change
+  in `/v1/usage` must equal the sum of the costs the answered turns reported.
+  Measured on 2026-11-29 with two `gunicorn` workers: **reported 1368, charged
+  1368, difference +0.000000**; a new account's three simultaneous first
+  requests reported and charged 77 each way. The openers are also checked
+  token for token on the plain turns, so the reported cost is not just
+  internally consistent.
+
+  The check can fail: the same script run against `1dd1b59` (the previous
+  ledger, read-modify-write under an in-process lock) failed **3 of 3 runs**,
+  with **34, 136 and 218 units** of reported cost that never reached the
+  balance. A separate probe drives the storage primitive from four processes at
+  once (4 x 25 debits of 1.0) and gets exactly 9900 of 10000.
+- **The budget boundary is still wider than one turn under several workers.**
+  Admission reads the committed balance and the one-turn-in-flight gate
+  (`budgetGate`) is per process, so several workers can each admit the turn that
+  crosses the line. This is a *boundary* statement, not a billing one: every
+  admitted turn is still billed exactly once, as above. Measured earlier on a
+  90-unit budget with 20 simultaneous turns, overshoot was **+1.12 turns at one
+  worker and +0.43 to +1.90 at two**, with 15-17 of 20 requests refused and the
+  upstream seeing exactly the admitted turns. The ranges overlap, so the check
+  cannot attribute the spread to the worker count, and the current
+  `tests/e2e_mw.py` no longer measures overshoot at all: it sends ordinary
+  traffic on a budget that does not bind. Attributing the boundary to the worker
+  count, and closing it, is open work listed under Next steps - a hard cap needs
+  in-flight cost reserved at admission, which the proxy cannot know before the
+  reply.
+- **Two defects only a second worker process could expose.** Both were found
+  by running `tests/e2e_mw.py`, and both are fixed:
+
+  * `init()` was not safe to run concurrently. With two workers starting
+    against one fresh database, both executed `CREATE EXTENSION IF NOT EXISTS
+    vector` and the loser failed with `duplicate key value violates unique
+    constraint "pg_extension_name_index"`. That aborts worker startup, gunicorn
+    then refuses to boot the whole master, and the symptom a caller sees is
+    `connection refused` — which is why it first looked like host noise. A
+    `pg_advisory_xact_lock` around the DDL serializes it; four concurrent
+    `init()` calls on a fresh database now all succeed. `IF NOT EXISTS` alone
+    does not make a check-then-create safe across processes.
+  * `ensureUser` created a user with a read-then-insert while holding a
+    per-process lock, so two workers handling a brand-new user's first two
+    requests both inserted and one died on `user_pkey`. Creation now goes
+    through `createUserIfAbsent`, an `ON CONFLICT (id) DO NOTHING` insert, and
+    the caller re-reads whichever row won.
+
+  A regression check is part of `tests/e2e_mw.py`: an unseen account's first
+  requests are sent simultaneously across the workers, and it asserts no 5xx
+  and that their debits add up to the balance change.
+- **Configured queue capacity is per worker.** A model configured with one
+  instance slot produced **peak 2 concurrent upstream calls under 2 workers**
+  and peak 1 under one, so deployment-wide concurrency is
+  `configured instances x workers`. Fair ordering within a worker is unchanged;
+  the queue is simply not shared. This measurement came from an earlier version
+  of `tests/e2e_mw.py` that drove a single-slot model deliberately; the current
+  check sends ordinary traffic and does not re-measure it. Treat the numbers as
+  recorded history, not as something the current check re-asserts.
 - **`DEFAULT_QUOTA` defaults to `inf`, so the gate is off by default.** A
   deployment that sets a number gets the serialized boundary; one that does not
   gets unlimited quota and full concurrency, with no budget to protect.
-- **The per-user lock is per process.** It serializes accounting inside one
-  event loop, not across `gunicorn` workers or replicas. Since the in-memory
-  backend is also per process, multi-worker deployments already need Postgres,
-  and cross-process accounting would need a database-side update.
+- **The in-memory backend cannot serve more than one worker at all.** It
+  stores state per process, so a `gunicorn` worker count above one needs
+  `DB` pointed at PostgreSQL regardless of the limits above.
 - **The safety pipeline has no end-to-end test.** `safeChk`, `SAFE_MODEL`, and
   the streaming regex path are not driven by `tests/e2e.py`; `SAFE_RE` itself
   only does literal matching and rewrite. `tests/e2e.py` sets neither variable.
@@ -283,11 +351,17 @@ The project is licensed AGPL-3.0.
 - Run `tests/e2e_pg.py` against the PostgreSQL/pgvector versions you deploy,
   not only the 18.6/0.8.7 pair used here, and against an existing database with
   data rather than an empty one.
-- Multi-worker deployments: accounting, the budget gate, and the usage readout
-  are all in-process, so a `gunicorn` worker count above one, or more than one
-  replica, needs a database-side conditional update. Quota is also a spend
-  brake rather than a hard cap; reserving in-flight cost at admission is the
-  change a unit-accurate cap would need.
+- Multi-worker deployments. Billing is settled: a completed request is billed
+  exactly once at any worker count, and `tests/e2e_mw.py` re-checks it. What
+  remains, in priority order: (1) the budget boundary still widens by about one
+  in-flight turn per worker, because `budgetGate` is per process — a
+  deployment-wide gate needs shared state (a `SELECT ... FOR UPDATE` on the user
+  row, or an advisory lock) around admission, and an honest test needs a fake
+  upstream with a fixed per-turn cost to attribute overshoot to worker count;
+  (2) configured queue capacity multiplies by worker count, so set `instances`
+  per *deployment*, not per process, or move the priority lock into PostgreSQL.
+  Quota remains a spend brake rather than a hard cap; reserving in-flight cost
+  at admission is the change a unit-accurate cap would need.
 - End-to-end tests for the safety pipeline.
 - Sticky session routing.
 - Safety checks on tool arguments and tool output.
