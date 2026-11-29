@@ -202,6 +202,10 @@ def seed(port: int, user: str) -> None:
 
 DECOY_TEXT = "Our espresso machine newsletter covers the machine and its machine room."
 
+# The passage written after a forced storage failure. It shares words with the
+# query the recovery step asks, so it must come back first if it was stored.
+HEALED_TEXT = "The filter must be replaced every six months."
+
 DB_PREFIX = "lmlayer_e2e_"
 
 
@@ -438,6 +442,78 @@ def main() -> int:
         ok(
             f"process 2: /v1/usage reports the persisted balance "
             f"({quota_now:.1f} of {FULL_QUOTA:.0f} after {3 + 1} metered turns)"
+        )
+
+        # ------------------------------------------- a seed the storage rejects
+        # The write happens before the reply, so a storage failure has a
+        # defined meaning: nothing stored, nothing charged. The caller must get
+        # a stable error, not driver text — a PostgreSQL error can name a table,
+        # a row, or (in a connection error) the DSN.
+        from openai import APIStatusError, OpenAI
+
+        run_dsn = dsn_for(base, run_db)
+        hidden = f"embedding{DIM}_hidden"
+        quota_before = get_json_auth(proxy.url + "/v1/usage", "alice").get("quota")
+        admin(f'ALTER TABLE embedding{DIM} RENAME TO "{hidden}"', run_dsn)
+        try:
+            client = OpenAI(
+                base_url=proxy.url + "/v1",
+                api_key="unused",
+                default_headers={"x-user-id": "alice"},
+            )
+            try:
+                client.embeddings.create(
+                    model="emb",
+                    input="a passage the storage cannot accept",
+                    extra_body={"document": "broken", "chunk": 10000},
+                )
+                fail("a seed whose storage write failed still returned 200")
+            except APIStatusError as exc:
+                if exc.status_code != 502:
+                    fail(f"storage failure should be 502, got {exc.status_code}: {exc.message}")
+                payload = json.loads(exc.response.text)
+                if (payload.get("error") or {}).get("code") != "storage_unavailable":
+                    fail(f"storage failure lacks a stable code: {payload}")
+                leaked = [
+                    word
+                    for word in ("relation", hidden, "asyncpg", "postgresql://", "SQL")
+                    if word in exc.response.text
+                ]
+                if leaked:
+                    fail(f"the client error leaks storage detail {leaked}: {exc.response.text}")
+        finally:
+            admin(f'ALTER TABLE "{hidden}" RENAME TO embedding{DIM}', run_dsn)
+        quota_after = get_json_auth(proxy.url + "/v1/usage", "alice").get("quota")
+        if quota_after != quota_before:
+            fail(f"a failed seed was charged: {quota_before} -> {quota_after}")
+        ok("a failed storage write -> 502 storage_unavailable, no storage detail in the body, nothing charged")
+
+        # And the recovery is real, not inferred: the same call succeeds once
+        # storage is back, and the next turn retrieves it immediately.
+        healed = client.embeddings.create(
+            model="emb",
+            input=HEALED_TEXT,
+            extra_body={"document": "healed", "chunk": 10000},
+        )
+        stored = getattr(healed, "stored", None) or (getattr(healed, "model_extra", None) or {}).get("stored")
+        if stored != 1:
+            fail(f"the retried seed did not report a stored row: {healed}")
+        after = chat(proxy.port, "alice", "healed-session", "when must the filter be replaced")
+        if not after["sources"]:
+            fail(f"the row was not retrievable on the next turn: {after['retrieval']}")
+        # Assert *this* document, not a non-empty list: earlier steps in the same
+        # run already seeded five rows, so a broken recovery would still come
+        # back with sources and pass a weaker check.
+        top = after["sources"][0]
+        if top["document"] != "healed" or HEALED_TEXT not in top["text"]:
+            fail(
+                "the retried seed was not what came back, so recovery is unproven: "
+                f"top={top['document']!r} {top['text']!r}, "
+                f"all={[s['document'] for s in after['sources']]}"
+            )
+        ok(
+            f"after the storage came back, a seed returned stored={stored} and the very next turn "
+            f"retrieved exactly it ({top['document']}, not a row seeded earlier)"
         )
     finally:
         # Teardown of *this run only*: the proxy and upstream it started, and

@@ -23,6 +23,7 @@ _ERROR_CODES = {
     'no quota': ('insufficient_quota', 402),
     'unsafe': ('content_filter', 422),
     'unsupport': ('model_not_found', 404),
+    'embedding storage failed': ('storage_unavailable', 502),
 }
 
 
@@ -32,6 +33,24 @@ async def openai_error(req: Request, exc: StarletteHTTPException) -> JSONRespons
     return JSONResponse(
         {'error': {'message': str(exc.detail), 'type': 'invalid_request_error', 'code': code}},
         status,
+    )
+
+
+@app.exception_handler(HTTPError)
+async def upstream_error(req: Request, exc: HTTPError) -> JSONResponse:
+    """Report an unreachable or failing upstream as an OpenAI-shaped error.
+
+    Retrieval already degrades (`retrieval.degraded`); the chat call itself
+    cannot, so its `httpx` error used to escape as a bare
+    `500 text/plain "Internal Server Error"`. That is the most likely first
+    mistake a new deployment makes — a wrong `MODEL` host — and it was the one
+    response shape an OpenAI client cannot parse as an error. `502` says the
+    layer is up and the upstream is not.
+    """
+    detail = str(exc) or type(exc).__name__
+    return JSONResponse(
+        {'error': {'message': f'upstream request failed: {detail}', 'type': 'api_error', 'code': 'upstream_unavailable'}},
+        502,
     )
 
 

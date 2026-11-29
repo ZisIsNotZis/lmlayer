@@ -119,10 +119,14 @@ def post_json(url: str) -> dict:
 
 
 class Servers:
-    def __init__(self, concurrency: int, quota: float, delay_ms: int = 0, chat_only: bool = False, no_retrieval_models: bool = False) -> None:
+    def __init__(self, concurrency: int, quota: float, delay_ms: int = 0, chat_only: bool = False, no_retrieval_models: bool = False, embedding_dim: int | None = None, dead_chat: bool = False) -> None:
         self.delay_ms = delay_ms
         self.chat_only = chat_only
         self.no_retrieval_models = no_retrieval_models
+        # `embedding_dim` lets a block declare a vector width the upstream does
+        # not produce; `dead_chat` points the chat model at a closed port.
+        self.embedding_dim = FAKE_DIM if embedding_dim is None else embedding_dim
+        self.dead_chat = dead_chat
         self.up_port = free_port()
         self.proxy_port = free_port()
         self.up_url = f"http://127.0.0.1:{self.up_port}"
@@ -139,10 +143,12 @@ class Servers:
         }
         if no_retrieval_models:
             self.model = {"qwen": self.model["qwen"]}
+        if dead_chat:
+            self.model["qwen"] = {"cost": 1, "instances": {f"http://127.0.0.1:{free_port()}": 1}}
         env = dict(os.environ)
         env.update(
             MODEL=json.dumps(self.model),
-            EMBEDDING_DIM=str(FAKE_DIM),
+            EMBEDDING_DIM=str(self.embedding_dim),
             EMBEDDING="5",
             RERANK="2",
             DEFAULT_QUOTA=str(quota),
@@ -242,11 +248,19 @@ def seed_documents(client) -> None:
         ("faq", "Shipping of the espresso machine takes five business days."),
     ]
     for name, text in docs:
-        client.embeddings.create(
+        rsp = client.embeddings.create(
             model="emb",
             input=text,
             extra_body={"document": name, "chunk": 10000},
         )
+        # A `200` must mean the passage is stored, so the very next turn can
+        # retrieve it. The write used to be a detached task, which on
+        # PostgreSQL could still be in flight when that turn arrived.
+        stored = getattr(rsp, "stored", None)
+        if stored is None:
+            stored = (getattr(rsp, "model_extra", None) or {}).get("stored")
+        if stored != 1:
+            fail(f"seeding {name} returned 200 without confirming the write: stored={stored!r}")
 
 
 def main() -> int:
@@ -296,6 +310,42 @@ def main() -> int:
         if srv.state()["embeddings"]:
             fail(f"S0b no embedding model is configured, but embeddings were called: {srv.state()['embeddings']}")
         ok(f"S0b chat-only MODEL map -> 200, retrieval={r0b.retrieval}, 0 embedding calls")
+
+    # S0c A seed whose width the storage cannot accept must be refused, not
+    # billed and silently dropped. EMBEDDING_DIM=96 against a 64-wide upstream
+    # is the configuration a reader gets by setting the variable to match their
+    # embedding server only half-way.
+    with Servers(concurrency=2, quota=1e9, embedding_dim=96) as srv:
+        mismatch = OpenAI(base_url=srv.proxy_url + "/v1", api_key="unused", default_headers={"x-user-id": "wide"})
+        before = get_json_auth(srv.proxy_url + "/v1/usage", "wide")["quota"]
+        try:
+            mismatch.embeddings.create(model="emb", input="the warranty is 24 months", extra_body={"document": "manual", "chunk": 10000})
+            fail("S0c a 64-wide embedding was accepted into a 96-wide column: the seed is billed and stores nothing")
+        except APIStatusError as exc:
+            if exc.status_code != 422 or "dimension" not in exc.message:
+                fail(f"S0c expected 422 with a dimension message, got {exc.status_code}: {exc.message}")
+        after = get_json_auth(srv.proxy_url + "/v1/usage", "wide")["quota"]
+        if after != before:
+            fail(f"S0c the refused seed was still billed: {before} -> {after}")
+        turn = mismatch.chat.completions.create(model="qwen", messages=[{"role": "user", "content": "hello"}])
+        if (turn.retrieval or {}).get("degraded") is not True:
+            fail(f"S0c the chat turn hid the refusal: retrieval={turn.retrieval!r}")
+        ok(f"S0c dimension mismatch refused with 422, nothing billed ({before} -> {after}), and the chat turn reports retrieval degraded")
+
+    # S0d A chat upstream that is not listening is the likeliest first mistake.
+    # It must be an OpenAI-shaped 502, not a bare text/plain 500.
+    with Servers(concurrency=2, quota=1e9, dead_chat=True) as srv:
+        orphan = OpenAI(base_url=srv.proxy_url + "/v1", api_key="unused", default_headers={"x-user-id": "orphan"})
+        try:
+            orphan.chat.completions.create(model="qwen", messages=[{"role": "user", "content": "hello"}])
+            fail("S0d a dead chat upstream answered")
+        except APIStatusError as exc:
+            if exc.status_code != 502:
+                fail(f"S0d expected 502 for a dead upstream, got {exc.status_code}: {exc.message}")
+            body = json.loads(exc.response.text)
+            if (body.get("error") or {}).get("code") != "upstream_unavailable":
+                fail(f"S0d the error is not the OpenAI envelope: {body}")
+        ok("S0d dead chat upstream -> 502 with the OpenAI envelope (upstream_unavailable)")
 
     with Servers(concurrency=args.concurrency, quota=1e9) as srv:
         def make_client(user: str) -> "OpenAI":

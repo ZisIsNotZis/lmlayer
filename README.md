@@ -56,6 +56,68 @@ History is keyed by user **and** `session`, and carried across requests by defau
 
 `GET /v1/usage` reports the same user's balance and current scheduling cost, and a refused request comes back as a 402 with an `insufficient_quota` code.
 
+Errors use one envelope, `{"error": {"message", "type", "code"}}`, so an OpenAI client can parse them:
+
+| Situation | Status | `code` |
+| --- | --- | --- |
+| quota exhausted | `402` | `insufficient_quota` |
+| unknown model | `404` | `model_not_found` |
+| unsafe content | `422` | `content_filter` |
+| seed width does not match `EMBEDDING_DIM` | `422` | `proxy_error` |
+| the seed's storage write failed | `502` | `storage_unavailable` |
+| upstream unreachable or failing | `502` | `upstream_unavailable` |
+
+An unreachable chat upstream is the likeliest first mistake in a new deployment (a wrong `MODEL` host). It returns `502` with this envelope instead of a bare `500 text/plain`, which no OpenAI client can parse.
+
+**One case where a failed turn still costs.** Retrieval runs before the chat call, and its embedding (and rerank) cost is charged when that call completes. If the chat call then fails, the turn returns an error and the balance has still moved by the retrieval cost — there is no refund. So reconcile `quota` against the costs of **answered** turns plus the retrieval cost of any failed ones; in an all-answering deployment the two agree exactly, which is what `tests/e2e_mw.py` checks.
+
+### The entry points for retrieval and for the balance
+
+**Retrieval.** It has no endpoint of its own; it is part of a chat turn. Seed data with `POST /v1/embeddings` and a `document` name — that name is what comes back as provenance:
+
+```bash
+curl http://localhost:8000/v1/embeddings \
+  -H 'Content-Type: application/json' -H 'x-user-id: alice' \
+  -d '{"model":"qwenEmb","input":"The warranty is 24 months.","document":"manual","chunk":10000}'
+```
+
+A `200` means the passages are stored: the write is committed before the reply, so the very next chat turn can retrieve them, on PostgreSQL as well as in memory. If the write fails the call returns `502` with code `storage_unavailable` instead of a `200` that stored nothing, the body carries no database text, and the seed is **not** charged — so the response is reconcilable: `200` means stored and charged, `502` means neither. (The upstream embedding call did happen; the operator absorbs that cost.)
+
+The response also says how many rows it stored (`stored`). **`EMBEDDING_DIM` must equal the width of the vectors your embedding server returns** (1024 by default). A seed whose width differs is refused with `422` and is not billed — it used to return `200`, charge you, and store nothing, which made every later retrieval silently empty.
+
+**The corpus is not per user.** Stored passages belong to the embedding model, not to the caller: anything seeded under `qwenEmb` is retrievable by every request that uses that model, whatever its `x-user-id`. That is what makes seeding useful (an operator loads documentation once) and it is also why `x-user-id` is not a security boundary for the corpus. Run a separate `lmlayer` (or a separate embedding model name) per audience that must not see another's documents; the `document` field is provenance, not an access control.
+
+A chat turn then retrieves from it when `EMBEDDING` is non-zero (the default is 5). Read the answer from the response body: `sources` lists `{document, text, score}` for the passages used, and `retrieval` says how many candidates there were, whether a reranker ran, and — if retrieval was skipped — `{"degraded": true, "error": ...}`. On a streamed turn both fields arrive on the chunk carrying `finish_reason`. `EMBEDDING=0` in the request body skips retrieval for that one turn.
+
+Seeding twice appends: the same passage sent again is stored again and can be returned twice. There is no delete or replace route, so seed each document once, or use a fresh database when you rebuild a corpus.
+
+**The balance.** `GET /v1/usage` with the same `x-user-id` is the only authority for what a user has left: `quota` is the stored balance (`null` for unlimited) and every metered turn moves it, so that is what you reconcile against. Its `cost` field is narrower: it is the decayed scheduling priority, and with several workers it is **per process** — a read can land on a worker that has not yet seen other workers' turns, so treat `cost` as a scheduling hint, not an accounting figure. `quota` is the number that is shared.
+
+### What one default process guarantees, and what changes when you scale out
+
+The default deployment is **one process with no database** (the in-memory backend). In that shape all three of these are real and tested: fair ordering (a per-model priority lock, priority = decayed user cost, ties served in arrival order), a one-turn-in-flight gate for a user with a finite budget, and a debit that applies exactly once per completed turn.
+
+With **several worker processes on one PostgreSQL**, only the last of those still holds across the whole deployment:
+
+| | one process | N workers, one PostgreSQL |
+| --- | --- | --- |
+| a completed request is billed once | yes | **yes** — the debit is one `UPDATE` in the database (`debitQuota`) |
+| a budgeted user has one turn in flight | yes | no — the gate is per process, so up to N turns can cross the limit |
+| fair ordering and queue capacity are deployment-wide | n/a | no — the priority lock and `instances` are per process |
+| `/v1/usage` `cost` reflects every worker's traffic | n/a | no — it is per process; `quota` is the shared number |
+
+So if you meter quota, one worker gives you the boundary described above. If you run several, you still collect every debit, but two limits multiply.
+
+**Queue capacity is per worker, and the arithmetic is a multiplication.** Every worker reads the same `MODEL` and builds its own lock with one slot per configured instance, so the number of calls a model can have in flight across the deployment is
+
+> `sum(instances) × workers`
+
+A model configured with `instances: {"http://a":2}` under 4 workers serves **8** concurrent calls, not 2. There is no deployment-wide knob to shrink: `instances` only exists inside each worker. To size it, divide the total you want by the worker count — `instances: {"http://a":2}` with 4 workers for 8 slots, or `{"http://a":1}` with 4 workers if 4 is acceptable — and remember each address needs a whole number of slots, so a per-address total is always a multiple of the worker count. Least-busy instance selection is also computed inside each worker, so with several instances the same upstream can still receive up to one call per slot per worker.
+
+**A budgeted user's in-flight turns are per worker too.** The one-turn gate is an in-process lock, so N workers can each have one turn in flight for the same user: a finite budget can be crossed by up to one turn per worker, and the cost of each crossing turn is known only after its reply. One worker is the only configuration where the gate is a deployment-wide boundary.
+
+The in-memory backend cannot serve more than one worker at all, since it stores everything per process.
+
 ### Persistent storage
 
 Start PostgreSQL with pgvector and pass its DSN to `lmlayer`:
@@ -115,7 +177,7 @@ docker compose up --build
 - **Quota and cost accounting** — per-user, exponentially decaying scheduling cost plus a quota check *before* any spend, so a spent-out user costs nothing: no embedding, no rerank, no upstream call, and a `402 insufficient_quota`. A user with a finite budget has one turn in flight at a time, so the boundary is the same whether the caller sends turns one at a time or twenty at once. `DEFAULT_QUOTA` is unset by default, meaning no budget and no gate; set a number to meter a user. Cost is known only after a response is metered, so a turn already in flight can cross the line by its own cost — it is a spend brake, not a hard cap. See the boundaries in [`docs/project-status.md`](docs/project-status.md).
 - **Fair scheduling** — a priority lock per model (priority = decayed user cost) and least-busy instance selection per request.
 
-> **What a completed request costs, with more than one worker.** A completed request is billed exactly once. The debit is a single `UPDATE ... SET quota = quota - :cost` in PostgreSQL (`debitQuota`, `db/pg.py`), so several worker processes cannot overwrite each other's debit; `tests/e2e_mw.py` checks that the balance moves by exactly the sum the answered turns reported. Two things are still per worker and you should know them before you scale out. **Queue capacity** is per process: a model configured with one instance slot serves one call per worker, so configure `instances` per deployment, not per process. **A budgeted user's one-turn-in-flight gate** is also per process, so a finite budget can be exceeded by more than one in-flight turn (one per worker) until the gate moves into shared storage. The +1 turn is unavoidable at any worker count, because cost is known only after the reply — quota is a spend brake, not a hard cap. An unconfigured deployment (`DEFAULT_QUOTA` unset) has neither a gate nor a budget, so neither applies.
+> **What a completed request costs, with more than one worker.** A completed request is billed exactly once. The debit is a single `UPDATE ... SET quota = quota - :cost` in PostgreSQL (`debitQuota`, `db/pg.py`), so several worker processes cannot overwrite each other's debit; `tests/e2e_mw.py` checks that the balance moves by exactly the sum the answered turns reported. Two things are still per worker and you should know them before you scale out. **Queue capacity** is per process and multiplies: a model's in-flight calls across the deployment are `sum(instances) × workers`, so `instances: 1` under 4 workers is 4 concurrent calls, and there is no deployment-wide setting — divide the total you want by the worker count. **A budgeted user's one-turn-in-flight gate** is also per process, so a finite budget can be exceeded by more than one in-flight turn (one per worker) until the gate moves into shared storage. The +1 turn is unavoidable at any worker count, because cost is known only after the reply — quota is a spend brake, not a hard cap. An unconfigured deployment (`DEFAULT_QUOTA` unset) has neither a gate nor a budget, so neither applies.
 - **Streaming** — SSE streaming with checks while tokens arrive.
 - **Flexible storage** — PostgreSQL/pgvector for production, in-memory storage for development.
 
@@ -180,6 +242,8 @@ It needs no database, no real model, and no credential, and nothing leaves `127.
 `tests/e2e_pg.py` covers the PostgreSQL backend: it creates a throwaway database on the server, starts the proxy against it, stops it, starts it again, and asserts that the same explicit session and the same retrieval sources come back; then it drops that database. Nothing it does can reach an existing database or table. It needs a real cluster — see [Persistent storage](#persistent-storage) for the one-command way to get a throwaway one. A pass is one piece of evidence, not a guarantee: the boundaries listed in [`docs/project-status.md`](docs/project-status.md) still apply.
 
 `tests/e2e_mw.py` checks the promise that matters when more than one worker process serves one database: **a completed request is billed exactly once.** It runs the app under `gunicorn` with `UvicornWorker` against one PostgreSQL, opens an account with its first ordinary request, sends a handful of ordinary turns spread over the workers, and compares the sum of the costs those turns reported with the change in the stored balance that `GET /v1/usage` shows. The same account's first simultaneous requests are checked the same way. `MW_WORKERS=1` runs the identical check as a control. It needs a real cluster the same way `tests/e2e_pg.py` does, and creates and drops only its own `lmlayer_e2e_mw_*` database.
+
+`tests/walkthrough.py` follows this page rather than testing a feature: it runs the quick start in its smallest shape (one chat server), then seeds retrieval data exactly as documented above and checks that the seeded document name comes back in `sources`, that `retrieval` reports candidates instead of degrading, and that `/v1/usage` moves by exactly the cost the calls reported. It needs no database, so it covers the default deployment.
 
 `tests/quota_edge_cases.py` covers the two balance values ordinary traffic never reaches, on a real server: an unlimited account (`DEFAULT_QUOTA` unset) must keep working and stay unlimited, and `/v1/usage` must render it as `null`; a finite balance must debit exactly.
 

@@ -11,22 +11,51 @@ that sits in front of any LLM server speaking the OpenAI API.
 
 ## Status
 
-The upstream baseline is `6c1dfde`. The functional change set on top of it is
-the commit titled `feat: make the documented entry point work, meter quota at
-admission, and expose retrieval provenance`. Everything below describes that
-tree, **verified by execution on 2026-11-29** on loopback with the in-memory
-backend and a deterministic fake upstream:
+This status describes the code and checks in this checkout. The preceding
+public version, `c543466`, fixed lost debits across PostgreSQL workers. This
+update adds the document seeding contract and client-visible diagnostics
+described below.
+
+What a reader can run here, in the order they would run it — all measured on
+2026-11-29 on loopback with a deterministic fake upstream and no credential:
+
+- `tests/e2e.py` passes 18 assertions against the in-memory backend;
+- `tests/e2e_pg.py` passes on a real PostgreSQL 18.6 with pgvector 0.8.7,
+  including a forced storage failure and the recovery after it;
+- `tests/e2e_mw.py` passes with two `gunicorn` worker processes: 1223 units
+  reported, 1223 charged, difference `+0.000000`;
+- `tests/walkthrough.py` passes all seven steps of the README quick start and
+  reconciles 54.0 = 49.0 chat + 5.0 seed;
+- `tests/quota_edge_cases.py`, `tests/log_hygiene.py` and
+  `tests/smoke_import.py` pass.
+
+The declared interpreter floor was measured separately, on **Python 3.11.18**
+with dependencies from PyPI: `app.py` imports with the four named routes and
+`tests/walkthrough.py` passes all seven steps. The remaining checks in the table
+were run on **3.12.16**. The PostgreSQL check was not repeated on 3.11.18.
+
+Each check is listed with the behaviour it demonstrates in the table below.
 
 | Check | What it shows | Last run |
 | --- | --- | --- |
 | `python tests/smoke_import.py` | the app imports and the four named routes exist | 2026-11-29, exit 0 |
-| `python tests/e2e.py` | the scenarios below, through the official `openai` client | 2026-11-29, `ALL PASS` (16 assertions); repeat attempts were cut short by the host's task ceiling, see Boundaries |
-| `python tests/e2e_mw.py` | every completed request is billed exactly once across worker processes on one PostgreSQL | 2026-11-29, `ALL PASS` at `MW_WORKERS=1, 2, 4`; control at `1dd1b59` failed 3/3, 34/136/218 units uncollected |
-| `python tests/e2e_pg.py` | the same explicit session and retrieval sources survive a proxy restart, on real PostgreSQL 18.6 + pgvector 0.8.7 | 2026-11-29, `ALL PASS` |
+| `python tests/e2e.py` | the scenarios below, through the official `openai` client | 2026-11-29, `ALL PASS` (18 assertions, including S0c/S0d); repeat attempts were cut short by the host's task ceiling, see Boundaries |
+| `python tests/e2e_mw.py` | every completed request is billed exactly once across worker processes on one PostgreSQL | 2026-11-29, `ALL PASS` at `MW_WORKERS=1, 2, 4`; the earlier read-modify-write debit failed this check 3/3, see *A completed request is billed exactly once* |
+| `python tests/e2e_pg.py` | the same explicit session and retrieval sources survive a proxy restart, on real PostgreSQL 18.6 + pgvector 0.8.7; a forced storage failure is `502` and uncharged; and the retried seed is the row the next turn retrieves | 2026-11-29, `ALL PASS` |
+| `python tests/walkthrough.py` | the README's own quick start, both shapes: smallest config, then seed → retrieve → reconcile `/v1/usage` | 2026-11-29, `ALL PASS` (cost 54.0 = 49.0 chat + 5.0 seed) |
 | `python tests/quota_edge_cases.py` | the debit arithmetic holds at both ends on PostgreSQL: unlimited stays unlimited, finite is exact | 2026-11-29, `ALL PASS` |
 | `python tests/log_hygiene.py` | no check prints the DSN it was given, so a password never reaches a log | 2026-11-29, `ALL PASS` |
+| seed contract (in `tests/e2e.py` S0c/S3, `tests/e2e_pg.py` last two steps) | a `200` seed is stored before the reply and retrievable on the next turn; a width mismatch is `422` and not billed; a storage failure is `502 storage_unavailable`, carries no database text, and is not billed; and the recovered seed — not an earlier row — is what retrieves | 2026-11-29, `ALL PASS`; the recovered-row assertion was shown to fail when the seed is not written |
 
 What the change set fixes, each with the observation that motivated it:
+
+- **A completed turn could cost nothing under several workers.** The debit read
+  the `user` row, subtracted in Python, and wrote the row back under a per-user
+  lock. That lock is per event loop, so two workers could each read the same
+  balance and the later write erased the earlier debit. It is fixed by moving
+  the decrement into the storage backend as one statement (`debitQuota`); see
+  *A completed request is billed exactly once* under Boundaries for the
+  measurements, the negative control, and what is still per worker.
 
 - **Cost decay had the wrong sign.** `addCost` multiplied by
   `_TIME_FAC**(t-now)` with `t` stored as 0, so cost *grew* with elapsed time
@@ -78,8 +107,11 @@ What the change set fixes, each with the observation that motivated it:
 - **A fresh PostgreSQL database failed on `init()`.** `CREATE INDEX ON
   embedding` named a table that does not exist; the table is
   `embedding{EMBEDDING_DIM}`. It now interpolates the model's table name and uses
-  `IF NOT EXISTS`. Still unexecuted (no Postgres available offline) — see
-  Boundaries.
+  `IF NOT EXISTS`. This was written without a server to run it against and was
+  wrong twice over: `CREATE INDEX IF NOT EXISTS` also needs an index *name*, or
+  PostgreSQL rejects the statement. Both are now executed by
+  `tests/e2e_pg.py` and `tests/e2e_mw.py` on a fresh database at every run, and
+  by four concurrent `init()` calls in the multi-worker check.
 - **README overstated session and quota behaviour.** It claimed history is only
   carried when the body sets a `session`; measured, a named user with no
   `session` gets one continuous conversation. It also described quota
@@ -94,6 +126,37 @@ What the change set fixes, each with the observation that motivated it:
   in both backends, and chat responses carry `sources` plus a `retrieval`
   summary (candidate count, whether rerank ran, which model) — on the final
   JSON body, or on the terminating stream chunk.
+- **A seed could return `200`, charge the caller, and store nothing.** Two
+  causes, both silent. `EMBEDDING_DIM` had to equal the upstream's output width
+  and nothing said so: a 64-wide model against the default 1024-wide column was
+  rejected by PostgreSQL inside a detached task, so the client saw `200` with a
+  cost and every later retrieval returned `sources: []`. And the write itself
+  was `spawn`ed, so even a matching width could still be in flight when the
+  caller's next turn queried it. Now the width is checked before the write
+  (`422`, not billed) and the write is awaited before the reply. The contract is
+  reconcilable in both directions: `200` means stored **and** charged; a failed
+  write is `502 storage_unavailable` with no database text in the body and no
+  charge for the seed. `tests/e2e.py` asserts `stored` on every seed, and
+  `tests/e2e_pg.py` forces a real write failure by renaming the table, checks
+  the error shape and the unchanged balance, then restores it and confirms the
+  next turn retrieves the retried seed. That last assertion names the document
+  (`healed`) and its text rather than only requiring a non-empty source list:
+  five rows were seeded earlier in the same run, so "some source came back"
+  would have passed even if the recovered write had never landed. Measured as a
+  negative control — with the retried seed not sent, the check returns
+  `['manual', 'manual']` and fails on exactly this assertion.
+- **An unreachable chat upstream returned a bare `500 text/plain`.** `app.py`
+  mapped only `HTTPException`, so the `httpx` error from the chat call escaped
+  the envelope every other error uses. That is the likeliest first mistake in a
+  new deployment — a wrong `MODEL` host — and the one shape an OpenAI client
+  cannot parse as an error. It is now `502 upstream_unavailable`.
+- **The retrieval corpus is not per user, and nothing said so.** Passages are
+  stored per embedding model, so anything seeded under `qwenEmb` is retrievable
+  by any caller using that model. That is the feature (an operator loads
+  documentation once) and also a boundary: `x-user-id` authenticates the caller
+  but does not partition the corpus. Documented in both READMEs, with the
+  supported way to isolate audiences — a separate deployment or embedding model
+  name — and a note that re-seeding appends rather than replaces.
 - **Retrieved text was written back into session history** as the user's own
   message, so every later turn replayed the previous turn's retrieval block.
   History now keeps the user's words (`core.py:301`).
@@ -129,6 +192,14 @@ deterministic fake upstream and no credential:
   is dead, `NotConfigured` when no embedding model is listed), and zero
   embedding calls in the latter case. This is the configuration a first-time
   reader copies.
+- **S0c / S0d — the two ways a first deployment goes wrong silently.** A seed
+  whose width does not match `EMBEDDING_DIM` is refused with `422` before any
+  write or charge, and the following chat turn reports retrieval as degraded
+  rather than returning an empty `sources` with no explanation. A chat upstream
+  that is not listening returns `502 upstream_unavailable` in the OpenAI
+  envelope, not a bare `text/plain` 500. Both were measured to fail on the
+  code before these fixes: S0c accepted the seed and billed it, S0d answered
+  `500 text/plain "Internal Server Error"`.
 - **S1–S3** — an ordinary turn; two explicit users each resuming two explicit
   sessions with no cross-talk, and `sessionFork` branching from a source
   history without writing back into it; retrieval provenance reaching the
@@ -172,6 +243,17 @@ deterministic fake upstream and no credential:
 ## Boundaries
 
 Not proven by the checks above:
+
+- **Retrieval has no per-audience or per-user partitioning, and no delete.**
+  Stored passages belong to the embedding model: every caller using that model
+  retrieves the same corpus regardless of `x-user-id`. `document` is provenance,
+  not access control. Two readers who must not see each other's documents need
+  two deployments or two embedding model names. Re-seeding the same text
+  appends, and `delEmbeddings` exists in both backends with no route that calls
+  it, so there is no supported way to remove or replace a passage — rebuilding a
+  corpus means a fresh database. Covered by the checks only as a measured
+  behaviour (a second user retrieved the first user's seeded passage), not as an
+  enforcement guarantee.
 
 - **The PostgreSQL/pgvector backend is now executed, on one specific pair.**
   `tests/e2e_pg.py` passed against PostgreSQL 18.6 with pgvector 0.8.7,
@@ -265,11 +347,15 @@ Not proven by the checks above:
   token for token on the plain turns, so the reported cost is not just
   internally consistent.
 
-  The check can fail: the same script run against `1dd1b59` (the previous
-  ledger, read-modify-write under an in-process lock) failed **3 of 3 runs**,
-  with **34, 136 and 218 units** of reported cost that never reached the
-  balance. A separate probe drives the storage primitive from four processes at
-  once (4 x 25 debits of 1.0) and gets exactly 9900 of 10000.
+  The check can fail, and that is why the debit is one statement: run against
+  the previous ledger — read-modify-write under an in-process lock — the same
+  script failed **3 of 3 runs**, with **34, 136 and 218 units** of reported
+  cost that never reached the balance. That earlier build is not in this
+  repository, so the numbers are a record of the measurement that motivated the
+  release, not a check a reader can re-run; what a reader can re-run is
+  `tests/e2e_mw.py` on this tree, which fails if the balance stops matching the
+  reported cost. A separate probe drives the storage primitive from four
+  processes at once (4 x 25 debits of 1.0) and gets exactly 9900 of 10000.
 - **The budget boundary is still wider than one turn under several workers.**
   Admission reads the committed balance and the one-turn-in-flight gate
   (`budgetGate`) is per process, so several workers can each admit the turn that
@@ -305,20 +391,41 @@ Not proven by the checks above:
   A regression check is part of `tests/e2e_mw.py`: an unseen account's first
   requests are sent simultaneously across the workers, and it asserts no 5xx
   and that their debits add up to the balance change.
-- **Configured queue capacity is per worker.** A model configured with one
-  instance slot produced **peak 2 concurrent upstream calls under 2 workers**
-  and peak 1 under one, so deployment-wide concurrency is
-  `configured instances x workers`. Fair ordering within a worker is unchanged;
-  the queue is simply not shared. This measurement came from an earlier version
-  of `tests/e2e_mw.py` that drove a single-slot model deliberately; the current
-  check sends ordinary traffic and does not re-measure it. Treat the numbers as
-  recorded history, not as something the current check re-asserts.
+- **Configured queue capacity is per worker, and multiplies.** A model
+  configured with one instance slot produced **peak 2 concurrent upstream calls
+  under 2 workers** and peak 1 under one. Measured again directly at four slots
+  and two processes: 16 concurrent turns were all served and the upstream saw
+  **peak 8 in flight**, not 4 — so deployment-wide capacity is
+  `sum(instances) x workers`, exactly. Every worker reads the same `MODEL` and
+  builds its own lock; there is no deployment-wide setting, and least-busy
+  instance selection is also computed per worker. To size a model, divide the
+  total you want by the worker count. Fair ordering within a worker is
+  unchanged; the queue is simply not shared. The one-slot numbers came from an
+  earlier version of `tests/e2e_mw.py` that drove a single-slot model on
+  purpose; the current check sends ordinary traffic which reaches a peak of 2 on
+  its two-slot model, re-asserting the shape rather than the 4-slot figure.
 - **`DEFAULT_QUOTA` defaults to `inf`, so the gate is off by default.** A
   deployment that sets a number gets the serialized boundary; one that does not
   gets unlimited quota and full concurrency, with no budget to protect.
 - **The in-memory backend cannot serve more than one worker at all.** It
   stores state per process, so a `gunicorn` worker count above one needs
   `DB` pointed at PostgreSQL regardless of the limits above.
+- **A turn that fails after retrieval still pays for the retrieval.** The
+  embedding (and rerank) cost is charged when that call completes, before the
+  chat call; a chat call that then fails leaves the balance moved with no
+  refund. Documented in both READMEs rather than fixed, because a refund needs
+  a compensating debit and a stable turn id, and because the charge is real —
+  the embedding server was paid for. Reconciliation must add the retrieval cost
+  of failed turns to the reported costs of answered ones.
+- **`/v1/usage` `cost` is per process under several workers.** It is the
+  decayed scheduling priority held in `core.py`'s in-process map, so a read can
+  land on a worker that has not yet seen other workers' turns (measured by the
+  reviewer: 4 distinct values across 24 reads at 4 workers, `0.0` on 19). The
+  persisted `quota` is unaffected — it is the shared number — and both READMEs
+  now say which field to reconcile against.
+- **`.env.example` called `DB` required.** It is optional: unset, the
+  in-memory backend is used. The file now says so, since it is also the
+  documented default for a first run.
 - **The safety pipeline has no end-to-end test.** `safeChk`, `SAFE_MODEL`, and
   the streaming regex path are not driven by `tests/e2e.py`; `SAFE_RE` itself
   only does literal matching and rewrite. `tests/e2e.py` sets neither variable.
@@ -348,6 +455,16 @@ The project is licensed AGPL-3.0.
 
 ## Next steps
 
+- Corpus management. There is no delete or replace route and no per-audience
+  partition: `delEmbeddings` exists in both backends with nothing calling it,
+  and every caller using an embedding model shares one corpus. A supported
+  `DELETE` (with the same provenance semantics as seeding) and an explicit
+  per-tenant scope are the two changes that would make retrieval usable for
+  more than one audience without separate deployments.
+- The seed write is now synchronous. That is one extra round trip per seeding
+  call, which is right for a seed and would not be for per-turn embedding of a
+  large corpus; if bulk loading becomes a path, it needs a batched endpoint
+  rather than a return to detached writes.
 - Run `tests/e2e_pg.py` against the PostgreSQL/pgvector versions you deploy,
   not only the 18.6/0.8.7 pair used here, and against an existing database with
   data rather than an empty one.

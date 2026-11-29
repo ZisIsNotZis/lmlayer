@@ -386,8 +386,13 @@ async def _chat(userId: str, headers: dict[str, str], req: ChatRequest) -> Async
             sources = documents
             if len(documents):
                 userMsg = _PROMPT_RAG.format(user=userMsg, RAG='\n\n'.join(i['text'] for i in documents))
-        except HTTPException:
-            pass
+        except HTTPException as exc:
+            # An embedding refusal (a dimension mismatch, a model typo in
+            # `embeddingModel`) used to leave `retrieval` unset, so the caller
+            # could not tell "nothing was retrieved" from "retrieval was
+            # refused". Answer the turn without context and say so.
+            retrieval = {'degraded': True, 'error': str(exc.detail)}
+            print('retrieval degraded:', repr(exc.detail))
         except HTTPError as exc:
             # Retrieval is an enhancement, not a precondition. An operator who
             # starts with only a chat server (the README's first command) used
@@ -525,20 +530,48 @@ async def embedding(userId: str, headers: dict[str, str], req: EmbeddingRequest,
         rsp: EmbeddingResponse = httpRsp.json()
         print(rsp)
         rsp['model'] = model
+        # `EMBEDDING_DIM` sizes the vector column and must equal the upstream's
+        # output width. A mismatch used to be silent and paid for: the row was
+        # rejected inside a detached task, so the caller saw `200` with a cost,
+        # stored nothing, and every later retrieval returned `sources: []`.
+        # Checked here, before the write and the charge, so a seed that cannot
+        # be stored is refused and not billed.
+        dims = {len(i['embedding']) for i in rsp['data'] if i.get('embedding') is not None}
+        if dims and dims != {EMBEDDING_DIM}:
+            got = ', '.join(map(str, sorted(dims)))
+            raise HTTPException(422, f'embedding dimension mismatch: EMBEDDING_DIM is {EMBEDDING_DIM} but the model returned {got}')
         usage = rsp.get('usage', Usage())
         prompt_n = usage.get('prompt_tokens', usage.get('total_tokens', 0))
         cost = prompt_n*_PP_FAC*MODEL[model].get('cost', 1.)
+        if add:
+            # Stored before the reply and before the charge, not with `spawn`.
+            # Two reasons. The caller's next request is allowed to retrieve
+            # this document, and a detached write can still be in flight when
+            # that request arrives — measured on PostgreSQL, a `200` seed
+            # followed immediately by a chat turn returned `sources: []` while
+            # the row landed a moment later. And the order makes the response
+            # reconcilable: `200` means stored *and* charged, while a storage
+            # failure means nothing was written and nothing was charged for the
+            # seed, with the upstream cost absorbed by the operator. (The
+            # upstream call did happen; only the caller is not billed for it.)
+            try:
+                await addEmbeddings([Embedding(
+                    model=model,
+                    document=req.get('document', ''),
+                    embedding=i['embedding'],
+                    text=j,
+                    prompt_n=prompt_n,
+                    cost=cost,
+                )for i, j in zip(rsp['data'], input)])
+            except Exception:
+                # The detail goes to the log, not to the caller: a driver error
+                # can carry a DSN, a table name, or a row the client never sent.
+                # The caller gets a stable code it can branch on.
+                print('embedding storage failed:', repr(format_exc()))
+                raise HTTPException(502, 'embedding storage failed')
+            rsp['stored'] = len(rsp['data'])
         await charge(userId, cost)
         rsp['cost'] = cost
-        if add:
-            spawn(addEmbeddings([Embedding(
-                model=model,
-                document=req.get('document', ''),
-                embedding=i['embedding'],
-                text=j,
-                prompt_n=prompt_n,
-                cost=cost,
-            )for i, j in zip(rsp['data'], input)]))
         return httpRsp.headers, rsp
     finally:
         MODEL[model]['instances'][url] += 1
