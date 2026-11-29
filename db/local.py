@@ -42,13 +42,19 @@ async def getDocuments(model: str) -> set[str]:
     return {i.document for i in _EMBEDDING.setdefault(model, [])}
 
 
-async def queryEmbeddings(model: str, embedding: list[float], n: int = 5) -> list[str]:
-    """Return top-`n` documents by cosine-similarity in-memory using numpy."""
+async def queryEmbeddings(model: str, embedding: list[float], n: int = 5) -> list[dict]:
+    """Return up to `n` nearest stored chunks by dot product, best first.
+
+    Each item carries its provenance: `{"document", "text", "score"}`. The
+    score is the raw dot product; stored vectors are unit-norm only if the
+    upstream returns normalized embeddings.
+    """
     text = _EMBEDDING.setdefault(model, [])
-    if len(text) > n:
-        # Use vectorized dot product and argpartition to efficiently select top-n
-        text = [text[i]for i in (np.array([i.embedding for i in text], 'f')@np.array(embedding, 'f')).argpartition(-n)[-n:]]
-    return [i.text for i in text]
+    if not text or n <= 0:
+        return []
+    scores = np.array([i.embedding for i in text], 'f')@np.array(embedding, 'f')
+    order = sorted(range(len(text)), key=lambda i: -float(scores[i]))[:n]
+    return [{'document': text[i].document, 'text': text[i].text, 'score': float(scores[i])} for i in order]
 
 
 async def addEmbeddings(embeddings: list[Embedding]) -> None:

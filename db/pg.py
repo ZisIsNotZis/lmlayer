@@ -23,7 +23,11 @@ async def init():
     async with _ENGINE.begin() as connection:
         await connection.exec_driver_sql('CREATE EXTENSION IF NOT EXISTS vector;')
         await connection.run_sync(Base.metadata.create_all)
-        await connection.exec_driver_sql('CREATE INDEX ON embedding USING hnsw(embedding vector_ip_ops);')
+        # The table is `embedding{EMBEDDING_DIM}` (`embedding64` in the e2e
+        # config, `embedding1024` by default). A bare `embedding` made `init()`
+        # fail on a fresh database, i.e. on every first production start.
+        # `IF NOT EXISTS` also makes a restart idempotent.
+        await connection.exec_driver_sql(f'CREATE INDEX IF NOT EXISTS ON {Embedding.__tablename__} USING hnsw(embedding vector_ip_ops);')
 
 
 async def _set(*o):
@@ -64,10 +68,17 @@ async def getDocuments(model: str) -> list[str]:
         return list((await session.scalars(select(Embedding.document).where(Embedding.model == model).distinct())).all())
 
 
-async def queryEmbeddings(model: str, embedding: list[float], n: int = 5) -> list[str]:
-    """Return top-`n` documents by nearest-neighbor distance to `embedding` for `model`."""
+async def queryEmbeddings(model: str, embedding: list[float], n: int = 5) -> list[dict]:
+    """Return up to `n` nearest chunks for `model` as `{document, text, score}`.
+
+    `pgvector`'s `<#>` is the negative inner product, so `-x` is the score
+    (larger is closer); ordering is ascending on the raw operator.
+    """
     async with _MAKER() as session:
-        return list((await session.scalars(select(Embedding.text).where(Embedding.model == model).order_by(Embedding.embedding.op('<#>')(embedding)).limit(n))).all())
+        rows = (await session.execute(
+            select(Embedding.document, Embedding.text, Embedding.embedding.op('<#')(embedding)).where(Embedding.model == model).order_by(Embedding.embedding.op('<#')(embedding)).limit(n)
+        )).all()
+    return [{'document': i[0], 'text': i[1], 'score': -float(i[2])} for i in rows]
 
 
 def addEmbeddings(embeddings: list[Embedding]) -> Coroutine:

@@ -6,10 +6,33 @@ Each route converts incoming requests, calls business logic in `core` and return
 
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import StreamingResponse, JSONResponse
+from fastapi.exceptions import RequestValidationError
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from typing import AsyncIterable
 from random import choice
+from math import isfinite, log
+import core
 from core import *
+_TF = core._TIME_FAC  # `import *` skips leading-underscore names
 app = FastAPI()
+
+# OpenAI-shaped error envelope. Clients built on the OpenAI SDK surface
+# `{"detail": "no quota"}` as an opaque message; `code` and `type` let a
+# caller branch on the cause and show something useful to its own user.
+_ERROR_CODES = {
+    'no quota': ('insufficient_quota', 402),
+    'unsafe': ('content_filter', 422),
+    'unsupport': ('model_not_found', 404),
+}
+
+
+@app.exception_handler(StarletteHTTPException)
+async def openai_error(req: Request, exc: StarletteHTTPException) -> JSONResponse:
+    code, status = _ERROR_CODES.get(str(exc.detail), ('proxy_error', exc.status_code))
+    return JSONResponse(
+        {'error': {'message': str(exc.detail), 'type': 'invalid_request_error', 'code': code}},
+        status,
+    )
 
 
 def clean(headers) -> dict[str, str]:
@@ -30,8 +53,19 @@ async def sse(rsp: AsyncIterable) -> AsyncIterable[str]:
 
     Yields server-sent events (SSE) encoded as text frames.
     """
-    async for i in rsp:
-        yield 'data: '+dumps(i, separators=(',', ':'), ensure_ascii=False)+'\n\n'
+    try:
+        async for i in rsp:
+            yield 'data: '+dumps(i, separators=(',', ':'), ensure_ascii=False)+'\n\n'
+    finally:
+        # A client that disconnects mid-stream leaves the producer suspended.
+        # Closing it here runs its `finally` (upstream slot, model lock, and
+        # the budget gate) instead of waiting for garbage collection.
+        await rsp.aclose()
+    # The OpenAI protocol terminates a stream with `data: [DONE]`. The upstream
+    # sends it; the proxy used to swallow it, so strict clients and gateways
+    # that wait for the sentinel saw a truncated stream. EOF alone is not a
+    # terminator for them, even though the Python SDK tolerates it.
+    yield 'data: [DONE]\n\n'
 
 
 @app.on_event('startup')
@@ -54,7 +88,16 @@ async def doChat(httpReq: Request) -> Response:
     req: ChatRequest = await httpReq.json()
     response = chat(httpReq.headers.get('x-user-id', ''), clean(httpReq.headers), req)
     headers = clean(await anext(response))
-    return StreamingResponse(sse(response), 200, headers) if req.get('stream') else JSONResponse(await anext(response), 200, headers)
+    if req.get('stream'):
+        return StreamingResponse(sse(response), 200, headers)
+    try:
+        body = await anext(response)
+    finally:
+        # Drive the producer to a close rather than abandoning it after two
+        # items: suspension inside a `finally`-guarded gate would otherwise
+        # leak until the garbage collector ran.
+        await response.aclose()
+    return JSONResponse(body, 200, headers)
 
 
 @app.post('/v1/embeddings')
@@ -75,6 +118,28 @@ async def doRerank(httpReq: Request) -> JSONResponse:
     """
     headers, rsp = await rerank(httpReq.headers.get('x-user-id', ''), clean(httpReq.headers), await httpReq.json())
     return JSONResponse(rsp, 200, clean(headers))
+
+
+@app.get('/v1/usage')
+async def usage(httpReq: Request) -> JSONResponse:
+    """Billing/quota readout for the calling user (`x-user-id`).
+
+    `cost` is the current decayed scheduler priority; `remaining` is the
+    user's quota balance (zero or below means refused). It does not spend
+    quota or create the user, and an unknown caller is reported with the
+    balance their first request would be admitted with.
+    """
+    userId = httpReq.headers.get('x-user-id', '')
+    quota = await peekQuota(userId)
+    return JSONResponse({
+        'user': userId,
+        # `null` means unlimited. JSON has no Infinity literal, so the default
+        # unlimited balance must not be serialized as one.
+        'quota': quota if isfinite(quota) else None,
+        'cost': costOf(userId),
+        'time_fac': _TF,
+        'half_life_s': (log(0.5)/log(_TF)) if 0 < _TF < 1 else None,
+    })
 
 
 @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"])

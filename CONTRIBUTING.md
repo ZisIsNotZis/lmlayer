@@ -5,10 +5,11 @@ Thanks for taking the time to improve `lmlayer`.
 ## Before you open a pull request
 
 1. Keep the change focused: one fix or feature per pull request.
-2. Run the smoke check:
+2. Run the checks. The smoke check needs no model or database; the end-to-end check needs `pip install openai` and touches nothing outside loopback.
 
    ```bash
    python tests/smoke_import.py
+   python tests/e2e.py
    ```
 
 3. If you changed behavior, configuration, or the HTTP surface, update the relevant docs (`README.md`, `.env.example`, `docs/project-status.md`).

@@ -5,13 +5,8 @@ Includes a tiny priority-lock helper and a simple chunk iterator for splitting t
 
 from asyncio import Future
 from heapq import heappop, heappush
+from itertools import count
 from typing import Iterator
-
-
-class Tuple(tuple):
-    """Small wrapper to make heap items comparable by priority (index 0)."""
-    def __lt__(self, value: tuple) -> bool:
-        return self[0] < value[0]
 
 
 class PriorityLock(list[tuple[float, Future]]):
@@ -20,24 +15,29 @@ class PriorityLock(list[tuple[float, Future]]):
     When `acquire` is called, if capacity exists (`n>0`) it consumes one slot
     and returns immediately. Otherwise the caller is enqueued and receives a
     Future that will be resolved when capacity is released.
+
+    Lower priority value wins; equal priorities are served in arrival order,
+    because a monotonic sequence number breaks ties inside the heap. Without
+    it, two waiters with the same priority would raise `TypeError` when Python
+    compared the `Future` objects.
     """
     def __init__(self, n=1):
         self.n = n
+        self._queue = count()
 
     def acquire(self, priority: float) -> None | Future:
         """Attempt to acquire a slot and return a Future if waiting is required."""
-        future = Future()
         if self.n:
             self.n -= 1
-        else:
-            future = Future()
-            heappush(self, Tuple((priority, future)))
-            return future
+            return None
+        future = Future()
+        heappush(self, (priority, next(self._queue), future))
+        return future
 
     def release(self):
         """Release a slot and resolve the next waiter if any."""
         while self:
-            _, future = heappop(self)
+            _, _, future = heappop(self)
             if not future.done():
                 return future.set_result(None)
         self.n += 1

@@ -5,9 +5,11 @@ backend model instances. Also provides a simple cost-decay accounting helper.
 """
 
 from time import time
+from math import isfinite
 from typing import AsyncIterator
-from asyncio import Task, gather
-from httpx import AsyncClient, Headers
+from asyncio import Lock, Semaphore, Task, gather
+from typing import Awaitable
+from httpx import AsyncClient, Headers, HTTPError
 from httpx_sse import aconnect_sse
 from re import compile
 from typing import TypedDict, NotRequired, Annotated
@@ -117,14 +119,120 @@ class RerankResponse(TypedDict):
 def addCost(user: str, cost: float = 0.) -> float:
     """Update and return decayed cost for a given user.
 
-    Costs decay exponentially over time using the configured time factor. This
-    function updates the internal `_COST` table and returns the new value.
+    Costs decay exponentially with wall-clock time. `TIME_FAC` is the fraction
+    of cost that survives one second (default half-life: 3600 s). The stored
+    value holds the timestamp it was last updated, so decay is applied for the
+    time that actually elapsed and the new total is stamped with `now`.
     """
-    v, t = _COST.get(user, (0., 0.))
-    v = v*_TIME_FAC**(t-time())+cost
-    _COST[user] = v, t
+    now = time()
+    v, t = _COST.get(user, (0., now))
+    v = v*_TIME_FAC**(now-t)+cost
+    _COST[user] = v, now
     return v
 
+
+def costOf(user: str) -> float:
+    """Current decayed cost for `user` without spending or updating anything."""
+    v, t = _COST.get(user, (0., time()))
+    return v*_TIME_FAC**(time()-t)
+
+
+_DEFAULT_QUOTA = float(getenv('DEFAULT_QUOTA', 'inf'))
+_BG: set[Task] = set()
+
+
+_USER_LOCK: dict[str, Lock] = {}
+_BUDGET_GATE: dict[str, Semaphore] = {}
+
+
+def userLock(userId: str) -> Lock:
+    """Per-user lock guarding the read-modify-write of a quota balance.
+
+    A request holds a `User` copy while it waits for the upstream, so without
+    serialization two concurrent turns both start from the same balance and the
+    later write erases the earlier debit. With 20 concurrent turns on a 90 -
+    credit budget, all 20 were admitted and the final balance was -214 for a
+    tracked cost of 320: debits were lost. The lock is only held around the
+    accounting read/write, never across an upstream call. Created lazily and
+    without awaiting, which is atomic on the event loop.
+    """
+    return _USER_LOCK.setdefault(userId, Lock())
+
+
+async def ensureUser(userId: str) -> User:
+    """Return the stored user, creating it with `DEFAULT_QUOTA` on first sight.
+
+    A first-seen user has no record at all. Without this, `getUser` returns a
+    zero-quota default *without* an id, so the very first request is admitted
+    and every later one is refused, and `GET /v1/usage` cannot tell a new user
+    from an unknown one. `DEFAULT_QUOTA` is prepaid credit in the same units as
+    model cost; it defaults to `inf` so an unconfigured deployment does not
+    refuse everyone.
+    """
+    async with userLock(userId):
+        user = await getUser(userId)
+        if not user.id:
+            user.id = userId
+            user.quota = _DEFAULT_QUOTA
+            await setUser(user)
+        return user
+
+
+async def charge(userId: str, cost: float) -> float:
+    """Debit `cost` from the stored balance atomically; return the new balance.
+
+    Re-reads the user inside the per-user lock instead of trusting the copy
+    that entered `chat`, so concurrent turns cannot overwrite each other's
+    debit.
+    """
+    async with userLock(userId):
+        user = await getUser(userId)
+        if not user.id:
+            user.id = userId
+            user.quota = _DEFAULT_QUOTA
+        user.quota -= cost
+        await setUser(user)
+        return user.quota
+
+
+async def peekQuota(userId: str) -> float:
+    """Quota `userId` would be admitted with, without creating or writing.
+
+    A caller who has never made a request has no stored record, and both
+    backends report one as zero quota. Reporting that directly would tell a
+    brand-new user they are blocked while their first request is in fact
+    admitted with `DEFAULT_QUOTA`. So an unknown user is reported with the
+    same balance `ensureUser` would give them.
+    """
+    user = await getUser(userId)
+    return user.quota if user.id else _DEFAULT_QUOTA
+
+
+def hasQuota(user: User) -> bool:
+    """True while the user has credit left.
+
+    Cost is only known after a response is metered, so admission is against the
+    balance left by *completed* requests. Requests already in flight for the
+    same user are not reserved, so a finite budget can be pushed below zero by
+    up to the cost of the turns that were concurrent with it. Each such turn is
+    then debited once (see `charge`); nothing is lost. The default
+    `DEFAULT_QUOTA` is `inf`: an operator who has not configured budgets must
+    not find the proxy refusing everyone out of the box.
+    """
+    return user.quota > 0
+
+
+def spawn(coro: Awaitable) -> Task:
+    """Schedule a background write, keeping a strong reference until it finishes.
+
+    `Task(...)` on its own is only weakly held by the event loop, so an
+    unreferenced task (a quota or session write) may be garbage-collected
+    before it ever runs. The set below pins it until completion.
+    """
+    task = Task(coro)
+    _BG.add(task)
+    task.add_done_callback(_BG.discard)
+    return task
 
 MODEL: dict[str, Model] = loads(getenv('MODEL', '{"qwen":{"cost":0,"instances":{"http://localhost:8080":1}},"qwenEmb":{"cost":0,"instances":{"http://localhost:8081":1},"embedding":true},"qwenRank":{"cost":0,"instances":{"http://localhost:8082":1},"rerank":true}}'))
 print(MODEL)
@@ -158,7 +266,7 @@ _PROMPT = getenv('PROMPT', 'You are a helpful assistant')
 # ```
 _PROMPT_RAG = getenv('PROMPT_RAG', "{user}\n\nHere's some possibly related information: {RAG}")
 _PP_FAC = float(getenv('PP_FAC', 1.))
-_TIME_FAC: float = float(getenv('TIME_FAC', .5**(1/-3600)))
+_TIME_FAC: float = float(getenv('TIME_FAC', .5**(1/3600)))
 CLIENT = AsyncClient(timeout=300)
 _SAFE_RE = compile(getenv('SAFE_RE', '炸弹'))
 _SAFE_MODEL = getenv('SAFE_MODEL', '')
@@ -169,7 +277,38 @@ _RERANK = int(getenv('RERANK', 2))
 _TOOL = getenv('TOOL', 'python bash').split()
 
 
+def budgetGate(userId: str) -> Semaphore:
+    """One-in-flight-turn gate for a user whose quota is finite.
+
+    Admission is a read of the committed balance, and the debit only lands
+    after the response is metered. Without serialization every turn that
+    arrives before the first debit commits sees the same untouched balance and
+    is admitted: measured, a 90-unit budget admitted 20 concurrent turns for
+    363-378 units, ~4x. Reserving an estimate instead would be worse, because
+    completion length is unknown before the call: an underestimate lets the
+    same burst through, an overestimate refuses a funded user.
+
+    So a budgeted user gets one turn in flight at a time; the boundary is then
+    the sequential one, and overshoot stays at the single documented turn.
+    `inf` (the default) bypasses the gate entirely, so an unconfigured install
+    and multi-user fairness are unaffected.
+    """
+    return _BUDGET_GATE.setdefault(userId, Semaphore(1))
+
+
 async def chat(userId: str, headers: dict[str, str], req: ChatRequest) -> AsyncIterator[Headers | ChatResponse]:
+    """Gate a budgeted user's turns, then run the pipeline in `_chat`."""
+    user = await ensureUser(userId)
+    if not isfinite(user.quota):
+        async for i in _chat(userId, headers, req):
+            yield i
+        return
+    async with budgetGate(userId):
+        async for i in _chat(userId, headers, req):
+            yield i
+
+
+async def _chat(userId: str, headers: dict[str, str], req: ChatRequest) -> AsyncIterator[Headers | ChatResponse]:
     """Handle a chat request and stream results from a model instance.
 
     This coroutine yields either an initial `Headers()` object (for streaming)
@@ -178,46 +317,86 @@ async def chat(userId: str, headers: dict[str, str], req: ChatRequest) -> AsyncI
     checks, and optional tool invocation.
     """
     session = req.get('session', '')
-    if not req['messages']:
+    if not req.get('messages'):
         yield Headers()
         yield ChatResponse(choices=[], messages=sum(([Message(role=i.role, content=i.userMsg), Message(role='assistant', content=i.content)] for i in await getMessages(userId, session)), []))
         return
     messages = await getMessages(userId, session)
     if sessionFork := req.get('sessionFork'):
         session = sessionFork
+        # A fork of a session that has no history has nothing to copy. Calling
+        # `addMessages()` with zero arguments raised `IndexError` inside a
+        # background task, which is swallowed: the caller got a 200 and the
+        # fork silently never existed.
         for i in messages:
             i.session = sessionFork
-        Task(addMessages(*messages))
+        if messages:
+            spawn(addMessages(*messages))
     userMsg = _SAFE_RE.sub('', req['messages'][-1].get('content') or '')
+    # `userMsg` is rewritten with retrieved context below; the session history
+    # must keep the user's own words, otherwise every later turn replays the
+    # previous turn's retrieval block as if the user had typed it.
+    storedMsg = userMsg
+    # Refuse before any spend: an exhausted user must not consume embeddings,
+    # reranking, an upstream slot, or quota. Checking only after retrieval let
+    # the RAG step itself push a fresh user into debt and turn the *first*
+    # request into a 422.
+    # The model is validated before retrieval, not after: retrieval spends one
+    # embedding call, so a typo in `model` used to be billed to the caller
+    # before the 404 that told them it was a typo.
+    model = req.get('model', next((i for i, j in MODEL.items()if j.get('chat', True)), ''))
+    if model not in MODEL:
+        raise HTTPException(422, 'unsupport')
+    user = await ensureUser(userId)
+    if not hasQuota(user):
+        raise HTTPException(422, 'no quota')
     totalCost = 0.
+    sources: list[dict] = []
+    retrieval: dict | None = None
     await safeChk(userMsg)
-    if nembedding := req.get('embedding', _EMBEDDING):
+    if (nembedding := req.get('embedding', _EMBEDDING)) and not any(j.get('embedding') for j in MODEL.values()):
+        # No embedding model is configured at all (the smallest `MODEL`, as in
+        # the README's one-upstream quick start). Nothing failed and nothing
+        # was spent; say retrieval was skipped rather than returning no
+        # `retrieval` field and leaving the caller to wonder.
+        retrieval = {'degraded': True, 'error': 'NotConfigured'}
+    elif nembedding:
         try:
             _, emb = await embedding(userId, headers, EmbeddingRequest(input=userMsg, model=req.get('embeddingModel') or ''), False)
             documents = await queryEmbeddings(emb['model'], emb['data'][0]['embedding'], nembedding)
             totalCost += emb['cost']
+            retrieval = {'embedding_model': emb['model'], 'candidates': len(documents), 'reranked': False, 'rerank_model': None}
             if len(documents) > (nrerank := req.get('rerank', _RERANK)):
                 try:
-                    _, rank = await rerank(userId, headers, RerankRequest(query=userMsg, documents=documents, top_n=nrerank, model=req.get('rerankModel', '')))
-                    documents = [documents[i['index']] for i in rank['results']]
+                    _, rank = await rerank(userId, headers, RerankRequest(query=userMsg, documents=[i['text'] for i in documents], top_n=nrerank, model=req.get('rerankModel', '')))
+                    documents = [{**documents[i['index']], 'score': i.get('relevance_score', documents[i['index']].get('score'))} for i in rank['results']]
+                    retrieval['reranked'] = True
+                    retrieval['rerank_model'] = rank['model']
                     totalCost += rank['cost']
-                except HTTPException:
-                    pass
+                except (HTTPException, HTTPError) as exc:
+                    # Keep the unranked candidates: a missing reranker costs
+                    # ranking quality, not the retrieved context itself.
+                    if isinstance(exc, HTTPError):
+                        print('rerank degraded:', repr(exc))
+            sources = documents
             if len(documents):
-                userMsg = _PROMPT_RAG.format(user=userMsg, RAG='\n\n'.join(documents))
+                userMsg = _PROMPT_RAG.format(user=userMsg, RAG='\n\n'.join(i['text'] for i in documents))
         except HTTPException:
             pass
-    model = req.get('model', next((i for i, j in MODEL.items()if j.get('chat', True)), ''))
-    if model not in MODEL:
-        raise HTTPException(422, 'unsupport')
+        except HTTPError as exc:
+            # Retrieval is an enhancement, not a precondition. An operator who
+            # starts with only a chat server (the README's first command) used
+            # to get an opaque 500 on the very first turn, because the dead
+            # embedding port surfaced as a connection error rather than an
+            # `HTTPException`. Answering without retrieval is the honest
+            # degradation; the reply says so in `retrieval`.
+            retrieval = {'degraded': True, 'error': type(exc).__name__}
+            print('retrieval degraded:', repr(exc))
     if lock := _LOCK[model].acquire(addCost(userId)):
         await lock
     url = max([i for i, j in MODEL[model]['instances'].items()if j], key=lambda i: _STICK.get((model, i, userId, session), 0)+MODEL[model]['instances'][i])
     MODEL[model]['instances'][url] -= 1
     try:
-        user = await getUser(userId)
-        if user.quota < 0:
-            raise HTTPException(422, 'no quota')
         req['messages'] = [Message(role='system', content=MODEL[model].get('prompt', _PROMPT))] + sum(([Message(role=i.role, content=i.userMsg), Message(role='assistant', content=i.content)]for i in messages), []) + [{'role': 'user', 'content': userMsg}]
         req['tools'] = [TOOL[i] for i in _TOOL]
         while True:
@@ -249,10 +428,20 @@ async def chat(userId: str, headers: dict[str, str], req: ChatRequest) -> AsyncI
                             for i in task:
                                 if i.done() and i.exception():
                                     await i
+                            if retrieval is not None and rsp.get('choices') and rsp['choices'][0].get('finish_reason'):
+                                rsp['sources'] = sources
+                                rsp['retrieval'] = retrieval
+                                sources = []
                             yield rsp
                     except JSONDecodeError:
                         pass
                 await gather(*task)
+                if retrieval is not None and sources:
+                    # No terminating chunk carried `finish_reason`, so the
+                    # caller has no way to see provenance otherwise. Emit one
+                    # well-formed chunk rather than a `choices: []` frame that
+                    # strict OpenAI clients may reject.
+                    yield {'object': 'chat.completion.chunk', 'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}], 'sources': sources, 'retrieval': retrieval}
                 print(reasoning_content, content, tool, arguments)
             else:
                 httpRsp = await CLIENT.post(url+'/v1/chat/completions', headers=headers, json=req)
@@ -273,15 +462,14 @@ async def chat(userId: str, headers: dict[str, str], req: ChatRequest) -> AsyncI
             prompt_n = timings.get('prompt_n', usage.get('prompt_tokens', usage.get('total_tokens', 0)-predicted_n))
             cost = (prompt_n*_PP_FAC + predicted_n)*MODEL[model].get('cost', 1.)
             addCost(userId, cost)
-            user.quota -= cost
+            await charge(userId, cost)
             totalCost += cost
             rsp['cost'] = totalCost
-            Task(setUser(user))
-            Task(addMessages(DbMessage(
+            spawn(addMessages(DbMessage(
                 user=userId,
                 session=session,
                 role=req['messages'][-1]['role'],
-                userMsg=userMsg,
+                userMsg=storedMsg,
                 reasoning_content=reasoning_content,
                 content=content,
                 cache_n=timings.get('cache_n', 0),
@@ -302,6 +490,9 @@ async def chat(userId: str, headers: dict[str, str], req: ChatRequest) -> AsyncI
                 req['messages'].append(Message(role='tool', name=tool, content=userMsg))
             else:
                 if not req.get('stream'):
+                    if retrieval is not None:
+                        rsp['sources'] = sources
+                        rsp['retrieval'] = retrieval
                     yield rsp
                 break
     finally:
@@ -313,14 +504,14 @@ async def embedding(userId: str, headers: dict[str, str], req: EmbeddingRequest,
     model = req.get('model') or next((i for i, j in MODEL.items()if j.get('embedding')), '')
     if model not in MODEL:
         raise HTTPException(422, 'unsupport')
+    user = await ensureUser(userId)
+    if not hasQuota(user):
+        raise HTTPException(422, 'no quota')
     if lock := _LOCK[model].acquire(addCost(userId)):
         await lock
     url = max([i for i, j in MODEL[model]['instances'].items()if j], key=lambda i: MODEL[model]['instances'][i])
     MODEL[model]['instances'][url] -= 1
     try:
-        user = await getUser(userId)
-        if user.quota < 0:
-            raise HTTPException(422, 'no quota')
         input = req['input']
         await safeChk(input if isinstance(input, str)else ''.join(input))
         input = req['input'] = list(chunkit(input, req.get('chunk', _CHUNK if add else 99999)))if isinstance(input, str)else input
@@ -332,11 +523,10 @@ async def embedding(userId: str, headers: dict[str, str], req: EmbeddingRequest,
         usage = rsp.get('usage', Usage())
         prompt_n = usage.get('prompt_tokens', usage.get('total_tokens', 0))
         cost = prompt_n*_PP_FAC*MODEL[model].get('cost', 1.)
-        user.quota -= cost
+        await charge(userId, cost)
         rsp['cost'] = cost
-        Task(setUser(user))
         if add:
-            Task(addEmbeddings([Embedding(
+            spawn(addEmbeddings([Embedding(
                 model=model,
                 document=req.get('document', ''),
                 embedding=i['embedding'],
@@ -354,14 +544,14 @@ async def rerank(userId: str, headers: dict[str, str], req: RerankRequest) -> tu
     model = req.get('model') or next((i for i, j in MODEL.items()if j.get('rerank')), '')
     if model not in MODEL:
         raise HTTPException(422, 'unsupport')
+    user = await ensureUser(userId)
+    if not hasQuota(user):
+        raise HTTPException(422, 'no quota')
     if lock := _LOCK[model].acquire(addCost(userId)):
         await lock
     url = max([i for i, j in MODEL[model]['instances'].items()if j], key=lambda i: MODEL[model]['instances'][i])
     MODEL[model]['instances'][url] -= 1
     try:
-        user = await getUser(userId)
-        if user.quota < 0:
-            raise HTTPException(422, 'no quota')
         print(url+'/v1/rerank', req)
         httpRsp = await CLIENT.post(url+'/v1/rerank', headers=headers, json=req)
         rsp: RerankResponse = httpRsp.json()
@@ -369,9 +559,8 @@ async def rerank(userId: str, headers: dict[str, str], req: RerankRequest) -> tu
         usage = rsp.get('usage', Usage())
         prompt_n = usage.get('prompt_tokens', usage.get('total_tokens', 0))
         cost = prompt_n*_PP_FAC*MODEL[model].get('cost', 1.)
-        user.quota -= cost
+        await charge(userId, cost)
         rsp['cost'] = cost
-        Task(setUser(user))
         return httpRsp.headers, rsp
     finally:
         MODEL[model]['instances'][url] += 1

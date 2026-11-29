@@ -39,3 +39,7 @@ Thumbs.db
 
 # Logs
 *.log
+
+# End-to-end check scratch output (tests/e2e.py writes its logs here; the
+# directory itself must not show up as untracked).
+tests/_e2e_out/
