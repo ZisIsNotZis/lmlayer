@@ -555,6 +555,20 @@ async def _chat(userId: str, headers: dict[str, str], req: ChatRequest) -> Async
                 content = ''
                 task = list[Task]()
                 async with aconnect_sse(CLIENT, 'POST', url+'/v1/chat/completions', headers=headers, json=req) as sses:
+                    # A reachable upstream that fails does not raise here: it
+                    # answers with a non-200 status or with a non-event body.
+                    # Yielding headers first sent the client `200` and then a
+                    # truncated body, which no OpenAI client can read as an
+                    # error. Refuse before any header goes out, so the caller
+                    # gets the documented `502 upstream_unavailable` envelope
+                    # on a streamed turn as well as a JSON one.
+                    if sses.response.status_code >= 400:
+                        raise HTTPError(f'upstream chat returned HTTP {sses.response.status_code}')
+                    if 'text/event-stream' not in sses.response.headers.get('content-type', ''):
+                        # A `MODEL` host answering `200` with something that is
+                        # not an event stream (a web page, a health document)
+                        # used to yield `200` and then an empty body.
+                        raise HTTPError('upstream did not answer with an event stream')
                     if req['messages'][-1]['role'] == 'user':
                         yield sses.response.headers
                     try:
@@ -586,11 +600,22 @@ async def _chat(userId: str, headers: dict[str, str], req: ChatRequest) -> Async
                 print(reasoning_content, content, call['name'], call['arguments'])
             else:
                 httpRsp = await CLIENT.post(url+'/v1/chat/completions', headers=headers, json=req)
+                # A reachable upstream answering 4xx/5xx is a failure of *this
+                # turn*, not a bare 500 from here: `raise_for_status` surfaces it
+                # as the same `502 upstream_unavailable` envelope an unreachable
+                # host gets. Checked before the body is parsed, since an error
+                # body has no `choices`.
+                httpRsp.raise_for_status()
                 if req['messages'][-1]['role'] == 'user':
                     yield httpRsp.headers
-                rsp: ChatResponse = httpRsp.json()
+                try:
+                    rsp: ChatResponse = httpRsp.json()
+                    message = rsp['choices'][0]['message']
+                except (JSONDecodeError, ValueError, KeyError, IndexError, TypeError):
+                    # `200` with a web page or a health document is a `MODEL`
+                    # pointed at the wrong service, not an empty answer.
+                    raise HTTPException(502, 'upstream response invalid')
                 print(rsp)
-                message = rsp['choices'][0]['message']
                 reasoning_content = message.get('reasoning_content', '')
                 content = _SAFE_RE.sub('', message.get('content') or '')
                 await safeChk(content)
@@ -714,7 +739,17 @@ async def embedding(userId: str, headers: dict[str, str], req: EmbeddingRequest,
         input = req['input'] = list(chunkit(input, req.get('chunk', _CHUNK if add else 99999)))if isinstance(input, str)else input
         print(url+'/v1/embeddings', req)
         httpRsp = await CLIENT.post(url+'/v1/embeddings', headers=headers, json=req)
-        rsp: EmbeddingResponse = httpRsp.json()
+        # A `MODEL` entry pointing at something that is not an embedding server
+        # is a common misconfiguration: the host answers `200` with a web page
+        # or a health document. That used to reach `rsp['data']` and raise
+        # `KeyError`, surfacing as a bare 500. It is an upstream that does not
+        # speak the protocol, which is the same class as one that is down.
+        httpRsp.raise_for_status()
+        try:
+            rsp: EmbeddingResponse = httpRsp.json()
+            rsp['data'][0]['embedding']
+        except (JSONDecodeError, ValueError, KeyError, IndexError, TypeError):
+            raise HTTPException(502, 'upstream response invalid')
         print(rsp)
         rsp['model'] = model
         # `EMBEDDING_DIM` sizes the vector column and must equal the upstream's
@@ -779,7 +814,12 @@ async def rerank(userId: str, headers: dict[str, str], req: RerankRequest) -> tu
     try:
         print(url+'/v1/rerank', req)
         httpRsp = await CLIENT.post(url+'/v1/rerank', headers=headers, json=req)
-        rsp: RerankResponse = httpRsp.json()
+        httpRsp.raise_for_status()
+        try:
+            rsp: RerankResponse = httpRsp.json()
+            rsp['results']
+        except (JSONDecodeError, ValueError, KeyError, TypeError):
+            raise HTTPException(502, 'upstream response invalid')
         print(rsp)
         usage = rsp.get('usage', Usage())
         prompt_n = usage.get('prompt_tokens', usage.get('total_tokens', 0))

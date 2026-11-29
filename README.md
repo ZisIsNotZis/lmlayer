@@ -65,9 +65,11 @@ Errors use one envelope, `{"error": {"message", "type", "code"}}`, so an OpenAI 
 | unsafe content | `422` | `content_filter` |
 | seed width does not match `EMBEDDING_DIM` | `422` | `proxy_error` |
 | the seed's storage write failed | `502` | `storage_unavailable` |
-| upstream unreachable or failing | `502` | `upstream_unavailable` |
+| upstream unavailable, or an invalid response before streaming begins | `502` | `upstream_unavailable` |
 
 An unreachable chat upstream is the likeliest first mistake in a new deployment (a wrong `MODEL` host). It returns `502` with this envelope instead of a bare `500 text/plain`, which no OpenAI client can parse.
+
+Before the proxy starts a reply, an unreachable model, upstream HTTP error, or a non-protocol reply such as a `200` health page returns `502 upstream_unavailable`. The response does not include the upstream address. A stream that drops after it starts can end without a completion marker. The client should treat that stream as incomplete. See `tests/e2e.py` S0d and S0e for unreachable hosts, upstream errors, misconfigured addresses, and recovery.
 
 **One case where a failed turn still costs.** Retrieval runs before the chat call, and its embedding (and rerank) cost is charged when that call completes. If the chat call then fails, the turn returns an error and the balance has still moved by the retrieval cost — there is no refund. So reconcile `quota` against the costs of **answered** turns plus the retrieval cost of any failed ones; in an all-answering deployment the two agree exactly, which is what `tests/e2e_mw.py` checks.
 

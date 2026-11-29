@@ -24,6 +24,7 @@ _ERROR_CODES = {
     'unsafe': ('content_filter', 422),
     'unsupport': ('model_not_found', 404),
     'embedding storage failed': ('storage_unavailable', 502),
+    'upstream response invalid': ('upstream_unavailable', 502),
 }
 
 
@@ -47,7 +48,11 @@ async def upstream_error(req: Request, exc: HTTPError) -> JSONResponse:
     response shape an OpenAI client cannot parse as an error. `502` says the
     layer is up and the upstream is not.
     """
-    detail = str(exc) or type(exc).__name__
+    # The class name, not `str(exc)`: a client error can quote the internal
+    # upstream URL (a model host an operator may consider private), and the
+    # caller can do nothing with it either way. The class is enough to tell
+    # "never connected" from "the server answered with an error".
+    detail = type(exc).__name__
     return JSONResponse(
         {'error': {'message': f'upstream request failed: {detail}', 'type': 'api_error', 'code': 'upstream_unavailable'}},
         502,

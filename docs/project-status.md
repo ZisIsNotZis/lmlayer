@@ -52,6 +52,7 @@ Each check is listed with the behaviour it demonstrates in the table below.
 | `python tests/log_hygiene.py` | no check prints the DSN it was given, so a password never reaches a log | 2026-11-29, `ALL PASS` |
 | web search (in `tests/e2e.py` S9, against `tests/fake_search.py`) | set `SEARCH_URL` and a chat turn searches, the model receives the results, and the caller gets them back marked `origin: "search"`; a mixed turn keeps seeded and web sources together; a streamed turn carries them on its single terminal event; with no `SEARCH_URL` the tool is not offered | 2026-11-29, `ALL PASS` in the `generic` and `searxng` contracts |
 | `python tests/search_smoke.py --upstream …` | the same path against a backend you run, exiting non-zero unless a real URL came back and was attributed | 2026-11-29, `ALL PASS` against a SearXNG-protocol fixture; a real SearXNG on Wikipedia was verified separately |
+| upstream failure before the reply starts (S0e in `tests/e2e.py`) | loopback 503 and a wrong-model address returning a 200 web page both yield `502 upstream_unavailable` in JSON and SSE modes; after the upstream is replaced, the same account succeeds three times in a row | 2026-11-29, isolated S0e PASS; also ran `tests/walkthrough.py` |
 | seed contract (in `tests/e2e.py` S0c/S3, `tests/e2e_pg.py` last two steps) | a `200` seed is stored before the reply and retrievable on the next turn; a width mismatch is `422` and not billed; a storage failure is `502 storage_unavailable`, carries no database text, and is not billed; and the recovered seed — not an earlier row — is what retrieves | 2026-11-29, `ALL PASS`; the recovered-row assertion was shown to fail when the seed is not written |
 
 What the change set fixes, each with the observation that motivated it:
@@ -248,6 +249,8 @@ deterministic fake upstream and no credential:
   references.
 
 ## Boundaries
+
+If an upstream fails after the proxy has started sending a streamed reply, that reply can end without a completion marker. This release verifies the HTTP error envelope for failures before the reply starts.
 
 Not proven by the checks above:
 

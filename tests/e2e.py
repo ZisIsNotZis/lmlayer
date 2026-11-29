@@ -119,7 +119,7 @@ def post_json(url: str) -> dict:
 
 
 class Servers:
-    def __init__(self, concurrency: int, quota: float, delay_ms: int = 0, chat_only: bool = False, no_retrieval_models: bool = False, embedding_dim: int | None = None, dead_chat: bool = False, search: bool = False, search_kind: str = "", strict_tools: bool = False) -> None:
+    def __init__(self, concurrency: int, quota: float, delay_ms: int = 0, chat_only: bool = False, no_retrieval_models: bool = False, embedding_dim: int | None = None, dead_chat: bool = False, search: bool = False, search_kind: str = "", strict_tools: bool = False, upstream_mode: str = "") -> None:
         self.delay_ms = delay_ms
         self.chat_only = chat_only
         self.no_retrieval_models = no_retrieval_models
@@ -127,6 +127,9 @@ class Servers:
         # not produce; `dead_chat` points the chat model at a closed port.
         self.embedding_dim = FAKE_DIM if embedding_dim is None else embedding_dim
         self.dead_chat = dead_chat
+        # `upstream_mode` swaps the deterministic fake for `tests/failing_upstream.py`
+        # for a failing status or a response that uses the wrong protocol.
+        self.upstream_mode = upstream_mode
         self.up_port = free_port()
         self.proxy_port = free_port()
         self.up_url = f"http://127.0.0.1:{self.up_port}"
@@ -191,10 +194,16 @@ class Servers:
 
     def __enter__(self) -> "Servers":
         self.up_log = open(self.log / "upstream.log", "w")
+        if self.upstream_mode:
+            target = "tests.failing_upstream:app"
+            up_env = dict(self.env, FAIL_MODE=self.upstream_mode)
+        else:
+            target = "tests.fake_upstream:app"
+            up_env = dict(self.env, FAKE_EMB_DIM=str(FAKE_DIM), FAKE_DELAY_MS=str(self.delay_ms))
         self.up = subprocess.Popen(
-            [PY, "-m", "uvicorn", "tests.fake_upstream:app", "--host", "127.0.0.1", "--port", str(self.up_port), "--log-level", "info"],
+            [PY, "-m", "uvicorn", target, "--host", "127.0.0.1", "--port", str(self.up_port), "--log-level", "info"],
             cwd=ROOT,
-            env=dict(self.env, FAKE_EMB_DIM=str(FAKE_DIM), FAKE_DELAY_MS=str(self.delay_ms)),
+            env=up_env,
             stdout=self.up_log,
             stderr=subprocess.STDOUT,
         )
@@ -724,6 +733,80 @@ def main() -> int:
             f"spent {spent:.0f} ({calls} upstream calls, no overspend beyond the one turn in flight)"
         )
 
+
+    # -------------------------------------------------- S0e upstream answers, badly
+    # The README distinguishes "unreachable" from "failing" and promises one
+    # 502 envelope for both. Only the unreachable half was tested (S0d). A
+    # reachable server answering 503 used to escape as a bare 500 in JSON and
+    # as `200` plus a truncated body when streamed — the second is the worse
+    # one, because an OpenAI client accepts the status and then dies on the
+    # body. A client that cannot tell "the answer failed" from "the answer was
+    # empty" cannot decide to retry, which is what an operator does during
+    # upstream maintenance.
+    def failing_call(srv, stream: bool, user: str) -> tuple[int, str, str]:
+        req = urllib.request.Request(
+            srv.proxy_url + "/v1/chat/completions",
+            data=json.dumps({"model": "qwen", "stream": stream, "messages": [{"role": "user", "content": "hello"}]}).encode(),
+            headers={"content-type": "application/json", "x-user-id": user},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.status, r.headers.get("content-type", ""), r.read().decode(errors="replace")
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.headers.get("content-type", ""), exc.read().decode(errors="replace")
+
+    for mode in ("status", "html"):
+        with Servers(concurrency=2, quota=1e9, no_retrieval_models=True, upstream_mode=mode) as srv:
+            for stream in (False, True):
+                label = "streamed" if stream else "json"
+                status, ctype, text = failing_call(srv, stream, f"failing-{mode}")
+                if status != 502:
+                    fail(f"S0e {mode} upstream ({label}) returned {status}, not 502: {text[:200]}")
+                if "json" not in ctype:
+                    fail(f"S0e {mode} upstream ({label}) returned {ctype}, not JSON: {text[:200]}")
+                payload = json.loads(text)
+                if (payload.get("error") or {}).get("code") != "upstream_unavailable":
+                    fail(f"S0e {mode} upstream ({label}) lacks the stable code: {payload}")
+                if srv.up_url in text or "127.0.0.1:" in text:
+                    fail(f"S0e the error repeats an internal upstream address: {text[:200]}")
+            what = {'status': '503 answered', 'html': '200 with a non-OpenAI body'}[mode]
+            ok(
+                f"S0e upstream {what}: both JSON and streamed turns -> "
+                "502 upstream_unavailable, no internal address"
+            )
+            # A failure is not a poison pill: the next turn on the same proxy
+            # must be able to fail cleanly again rather than wedging the slot or
+            # the lock. (A successful retry needs a working upstream, which is
+            # the S1 case on a healthy server.)
+            status, _, _ = failing_call(srv, False, f"failing-{mode}")
+            if status != 502:
+                fail(f"S0e the turn after a failed {mode} turn returned {status}, not 502")
+            ok(f"S0e {mode}: the next request is still handled (no wedged slot or lock)")
+
+    # The case an operator actually hits: an upstream is down for a while, then
+    # comes back. A failure must not turn a transient outage into a permanent
+    # one by leaving the model slot, the model lock, or the user's in-flight
+    # gate held. The upstream is replaced on the same port by the working fake.
+    with Servers(concurrency=2, quota=1e9, no_retrieval_models=True, upstream_mode="status") as srv:
+        during = failing_call(srv, False, "recovering")
+        if during[0] != 502:
+            fail(f"S0e the outage did not fail cleanly: {during[0]} {during[2][:160]}")
+        srv.up.terminate()
+        srv.up.wait(timeout=15)
+        srv.up_log.close()
+        srv.up_log = open(srv.log / "upstream-recovered.log", "w")
+        srv.up = subprocess.Popen(
+            [PY, "-m", "uvicorn", "tests.fake_upstream:app", "--host", "127.0.0.1", "--port", str(srv.up_port), "--log-level", "warning"],
+            cwd=ROOT,
+            env=dict(srv.env, FAKE_EMB_DIM=str(FAKE_DIM)),
+            stdout=srv.up_log,
+            stderr=subprocess.STDOUT,
+        )
+        wait_http(srv.up_url + "/health", proc=srv.up, log=srv.log / "upstream-recovered.log")
+        after = [failing_call(srv, False, "recovering")[0] for _ in range(3)]
+        if after != [200, 200, 200]:
+            fail(f"S0e turns after the upstream recovered returned {after}, not 200 x3")
+        ok("S0e after the upstream recovered, three turns on the same user all succeeded (no wedged slot, lock, or gate)")
 
     # ------------------------------------------------------------ S9 search
     # The path a user asks for: an ordinary chat turn asks a question whose
