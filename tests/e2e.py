@@ -119,7 +119,7 @@ def post_json(url: str) -> dict:
 
 
 class Servers:
-    def __init__(self, concurrency: int, quota: float, delay_ms: int = 0, chat_only: bool = False, no_retrieval_models: bool = False, embedding_dim: int | None = None, dead_chat: bool = False) -> None:
+    def __init__(self, concurrency: int, quota: float, delay_ms: int = 0, chat_only: bool = False, no_retrieval_models: bool = False, embedding_dim: int | None = None, dead_chat: bool = False, search: bool = False, search_kind: str = "", strict_tools: bool = False) -> None:
         self.delay_ms = delay_ms
         self.chat_only = chat_only
         self.no_retrieval_models = no_retrieval_models
@@ -161,6 +161,24 @@ class Servers:
             OMP_NUM_THREADS="1",
             MKL_NUM_THREADS="1",
         )
+        # `strict_tools` makes the fake upstream reject a malformed tool round trip.
+    # `search` starts the local synthetic search backend and offers the
+        # `search` tool through `SEARCH_URL`. Off by default, so every other
+        # block proves the tool is not advertised when nothing is configured.
+        self.search = search
+        self.search_proc: subprocess.Popen | None = None
+        # Enforce the tool-message schema at the fixture when asked. A permissive
+        # fake answered a round trip that a strict server rejects, so the strict
+        # contract is what the default block below should honour.
+        self.strict_tools = strict_tools
+        if strict_tools:
+            env["FAKE_STRICT_TOOLS"] = "1"
+        if search:
+            self.search_url = f"http://127.0.0.1:{free_port()}"
+            env["SEARCH_URL"] = self.search_url
+            env["SEARCH_TOP"] = "2"
+            if search_kind:
+                env["SEARCH_KIND"] = search_kind
         env.pop("DB", None)
         self.env = env
         self.up: subprocess.Popen | None = None
@@ -181,6 +199,16 @@ class Servers:
             stderr=subprocess.STDOUT,
         )
         wait_http(self.up_url + "/health", proc=self.up, log=self.log / "upstream.log")
+        if self.search:
+            self.search_log = open(self.log / "search.log", "w")
+            self.search_proc = subprocess.Popen(
+                [PY, "-m", "uvicorn", "tests.fake_search:app", "--host", "127.0.0.1", "--port", str(int(self.search_url.rsplit(":", 1)[1])), "--log-level", "warning"],
+                cwd=ROOT,
+                env=self.env,
+                stdout=self.search_log,
+                stderr=subprocess.STDOUT,
+            )
+            wait_http(self.search_url + "/health", proc=self.search_proc, log=self.log / "search.log")
         self.proxy_log = open(self.log / "proxy.log", "w")
         self.proxy = subprocess.Popen(
             [PY, "-m", "uvicorn", "app:app", "--host", "127.0.0.1", "--port", str(self.proxy_port), "--log-level", "warning"],
@@ -193,7 +221,7 @@ class Servers:
         return self
 
     def __exit__(self, *exc) -> None:
-        for proc in (self.proxy, self.up):
+        for proc in (self.proxy, self.up, self.search_proc):
             if proc and proc.poll() is None:
                 proc.terminate()
                 try:
@@ -202,6 +230,8 @@ class Servers:
                     proc.kill()
         self.proxy_log.close()
         self.up_log.close()
+        if self.search_proc is not None:
+            self.search_log.close()
 
     def set_delay(self, ms: int) -> None:
         retry(post_json, self.up_url + f"/_obs/delay/{ms}")
@@ -225,6 +255,18 @@ class Servers:
     def state(self) -> dict:
         self.alive()
         return retry(get_json, self.up_url + "/_obs/state")
+
+    def search_state(self) -> dict:
+        """What the synthetic search backend was actually asked."""
+        assert self.search_url
+        return retry(get_json, self.search_url + "/_obs/state")
+
+    def seed(self, user: str, document: str, text: str) -> None:
+        """Write one passage into the operator's corpus for `user`."""
+        from openai import OpenAI
+
+        client = OpenAI(base_url=self.proxy_url + "/v1", api_key="unused", default_headers={"x-user-id": user})
+        client.embeddings.create(model="emb", input=text, extra_body={"document": document, "chunk": 10000})
 
     def reset(self) -> None:
         self.alive()
@@ -682,6 +724,169 @@ def main() -> int:
             f"spent {spent:.0f} ({calls} upstream calls, no overspend beyond the one turn in flight)"
         )
 
+
+    # ------------------------------------------------------------ S9 search
+    # The path a user asks for: an ordinary chat turn asks a question whose
+    # answer is not in the operator's corpus, the model asks for the `search`
+    # tool, the layer runs it, and the *caller* gets back the pages that were
+    # used with their URLs. Two halves matter and are checked separately: the
+    # model must actually receive the results (its reply echoes them) and the
+    # caller must see where they came from.
+    # `strict_tools=True`: the fake upstream enforces the tool-message schema a
+    # strict OpenAI-shaped server enforces, which is how the missing
+    # `tool_call_id` was found. The permissive path is not the contract.
+    with Servers(concurrency=2, quota=1e9, search=True, strict_tools=True) as srv:
+        erin = OpenAI(base_url=srv.proxy_url + "/v1", api_key="unused", default_headers={"x-user-id": "erin"})
+        r = erin.chat.completions.create(
+            model="qwen",
+            extra_body={"embedding": 0},
+            messages=[{"role": "user", "content": "SEARCH: default request timeout in version 2.4"}],
+        )
+        body = json.loads(r.choices[0].message.content)
+        sources = r.sources or []
+        search = r.search or {}
+        asked = srv.search_state()["queries"]
+        if asked != ["default request timeout in version 2.4"]:
+            fail(f"S9 the search backend was not asked the model's query: {asked}")
+        if not search.get("sourced"):
+            fail(f"S9 a turn that searched is not marked as sourced: {search}")
+        if not sources:
+            fail("S9 the caller received no attributable results for a turn that searched")
+        top = sources[0]
+        if top.get("origin") != "search" or not top.get("document", "").startswith("https://"):
+            fail(f"S9 the returned source is not an attributable web result: {top}")
+        if "45 seconds" not in (top.get("text") or ""):
+            fail(f"S9 the returned snippet is not the matched page: {top}")
+        if top["document"] not in body.get("tool", ""):
+            fail(f"S9 the model was not given the same page the caller was shown: {body.get('tool', '')!r}")
+        ok(
+            f"S9 search: the chat turn returned {len(sources)} attributable result(s), "
+            f"top={top['document']} (model saw the same page)"
+        )
+
+        # A streamed turn is the common client shape and goes through a
+        # different code path, so it needs its own assertion: the results must
+        # reach the caller on the chunk that ends the turn, not only on a
+        # non-streamed body.
+        srv.reset()
+        seen = {}
+        streamed = erin.chat.completions.create(
+            model="qwen",
+            stream=True,
+            extra_body={"embedding": 0},
+            messages=[{"role": "user", "content": "SEARCH: configuring request timeouts"}],
+        )
+        for chunk in streamed:
+            extra = getattr(chunk, "model_extra", None) or {}
+            if extra.get("sources") or extra.get("search"):
+                seen = extra
+        if not seen.get("sources"):
+            fail(f"S9 a streamed search turn exposed no sources: {seen}")
+        if not (seen.get("search") or {}).get("sourced"):
+            fail(f"S9 a streamed search turn is not marked as sourced: {seen.get('search')}")
+        streamed_top = seen["sources"][0]
+        if streamed_top.get("origin") != "search" or not streamed_top.get("document", "").startswith("https://"):
+            fail(f"S9 the streamed source is not an attributable web result: {streamed_top}")
+        ok(f"S9 streamed search: results reach the caller on the final chunk (top={streamed_top['document']})")
+
+        # The ordinary mixed case, and the one a reader actually has: a question
+        # that needs the operator's own seeded policy *and* a page published
+        # after the seed. Both sets must come back together, each marked with
+        # its `origin`, in JSON and on the stream's final chunk. Keeping only
+        # the web links (the earlier behaviour) left the caller unable to tell
+        # what the answer was built on.
+    with Servers(concurrency=2, quota=1e9, search=True) as srv:
+        srv.seed("hal", "local-versioning", "Our internal policy is that only version 2.3 is deployed.")
+        hal = OpenAI(base_url=srv.proxy_url + "/v1", api_key="unused", default_headers={"x-user-id": "hal"})
+        mixed = hal.chat.completions.create(
+            model="qwen",
+            extra_body={"embedding": 3},
+            messages=[{"role": "user", "content": "SEARCH: within the version policy, what changed in version 2.4?"}],
+        )
+        mixed_sources = mixed.sources or []
+        origins = {i.get("origin") for i in mixed_sources}
+        if origins != {"seeded", "search"}:
+            fail(f"S9 a mixed turn did not report both kinds of source: {[(i.get('origin'), i.get('document')) for i in mixed_sources]}")
+        seeded = [i for i in mixed_sources if i.get("origin") == "seeded"]
+        web = [i for i in mixed_sources if i.get("origin") == "search"]
+        if not any(i["document"] == "local-versioning" for i in seeded):
+            fail(f"S9 the seeded passage lost its provenance in a mixed turn: {seeded}")
+        if not any(i["document"].startswith("https://") for i in web):
+            fail(f"S9 the web result lost its provenance in a mixed turn: {web}")
+        if not (mixed.search or {}).get("sourced"):
+            fail(f"S9 a mixed turn did not report the search as sourced: {mixed.search}")
+        ok(f"S9 mixed turn: {len(mixed_sources)} sources kept together, {len(seeded)} seeded + {len(web)} web (JSON)")
+
+        streamed_mixed = hal.chat.completions.create(
+            model="qwen",
+            stream=True,
+            extra_body={"embedding": 3},
+            messages=[{"role": "user", "content": "SEARCH: within the version policy, what changed in version 2.4?"}],
+        )
+        events = []
+        for chunk in streamed_mixed:
+            extra = getattr(chunk, "model_extra", None) or {}
+            finish = chunk.choices[0].finish_reason if chunk.choices else None
+            if extra.get("sources") or extra.get("search") or finish:
+                events.append((finish, [(i.get("origin"), i.get("document")) for i in extra.get("sources") or []]))
+        finals = [e for e in events if e[0] == "stop"]
+        # Exactly one terminal event, and it is the one carrying everything. A
+        # client stops reading at the first `stop`, so an earlier, partial one
+        # is a lost answer even if a later chunk is complete.
+        if len(finals) != 1:
+            fail(f"S9 a streamed mixed turn sent {len(finals)} terminal events, expected exactly 1: {events}")
+        final_origins = {o for o, _ in finals[0][1]}
+        if final_origins != {"seeded", "search"}:
+            fail(f"S9 the stream's single terminal event lost one side of its sources: {finals[0][1]}")
+        if any(e[0] is None and e[1] for e in events[:-1]):
+            fail(f"S9 provenance was attached before the turn ended: {events}")
+        ok(f"S9 mixed turn: one terminal stream event, carrying both sets ({len(finals[0][1])} sources)")
+
+        # The same user path against a SearXNG-shaped backend: no adapter code
+        # in front of it, `GET /search?format=json`, and a result whose snippet
+        # is in `content`. Tested separately because the field mapping is where
+        # an integration breaks.
+        srv.reset()
+    with Servers(concurrency=2, quota=1e9, search=True, search_kind="searxng") as srv:
+        gina = OpenAI(base_url=srv.proxy_url + "/v1", api_key="unused", default_headers={"x-user-id": "gina"})
+        r = gina.chat.completions.create(
+            model="qwen",
+            extra_body={"embedding": 0},
+            messages=[{"role": "user", "content": "SEARCH: version 2.4 request timeout"}],
+        )
+        body = json.loads(r.choices[0].message.content)
+        sources = r.sources or []
+        if not (r.search or {}).get("sourced") or not sources:
+            fail(f"S9 searxng backend returned no attributable result: search={r.search} sources={sources}")
+        top = sources[0]
+        if not top.get("document", "").startswith("https://") or "45 seconds" not in (top.get("text") or ""):
+            fail(f"S9 searxng snippet was not mapped from `content`: {top}")
+        if top["document"] not in body.get("tool", ""):
+            fail("S9 the model was not given the searxng result the caller was shown")
+        ok(f"S9 searxng backend: GET /search?format=json mapped to an attributable source (top={top['document']})")
+
+        # No configuration, no advertised tool. This is the other half of the
+        # contract: a deployment that never set `SEARCH_URL` must not offer a
+        # tool that cannot work, and must not charge for one.
+        srv.reset()
+    with Servers(concurrency=2, quota=1e9) as srv:
+        frank = OpenAI(base_url=srv.proxy_url + "/v1", api_key="unused", default_headers={"x-user-id": "frank"})
+        before = get_json_auth(srv.proxy_url + "/v1/usage", "frank")["quota"]
+        r = frank.chat.completions.create(
+            model="qwen",
+            extra_body={"embedding": 0},
+            messages=[{"role": "user", "content": "SEARCH: anything at all"}],
+        )
+        after = get_json_auth(srv.proxy_url + "/v1/usage", "frank")["quota"]
+        if getattr(r, "search", None):
+            fail(f"S9 an unconfigured deployment reported a search: {r.search}")
+        if getattr(r, "sources", None):
+            fail(f"S9 an unconfigured deployment returned web sources: {r.sources}")
+        if len(srv.state()["chat_log"]) != 1:
+            fail("S9 an unconfigured deployment ran a tool loop; the model was called more than once")
+        if before is None or after is None or after > before:
+            fail(f"S9 an unconfigured deployment charged more than the single turn: {before} -> {after}")
+        ok("S9 with no SEARCH_URL the tool is not offered, no source is invented, and the turn is billed once")
 
     print("\nALL PASS")
     return 0

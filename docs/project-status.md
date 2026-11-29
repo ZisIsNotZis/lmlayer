@@ -12,22 +12,27 @@ that sits in front of any LLM server speaking the OpenAI API.
 ## Status
 
 This status describes the code and checks in this checkout. The preceding
-public version, `c543466`, fixed lost debits across PostgreSQL workers. This
-update adds the document seeding contract and client-visible diagnostics
-described below.
+public version, `c47b852`, made seeding visible before acknowledgement and
+reported unsuccessful writes without debiting quota. This release adds web
+search and the tool-message round trip described below.
 
 What a reader can run here, in the order they would run it — all measured on
 2026-11-29 on loopback with a deterministic fake upstream and no credential:
 
-- `tests/e2e.py` passes 18 assertions against the in-memory backend;
+- `tests/e2e.py` covers the ordinary in-memory path and the web search cases listed below;
 - `tests/e2e_pg.py` passes on a real PostgreSQL 18.6 with pgvector 0.8.7,
   including a forced storage failure and the recovery after it;
-- `tests/e2e_mw.py` passes with two `gunicorn` worker processes: 1223 units
-  reported, 1223 charged, difference `+0.000000`;
+- `tests/e2e_mw.py` passes with two `gunicorn` worker processes: the balance
+  moves by exactly the sum the answered turns reported, to `+0.000000`. The
+  total is a property of the generated turn lengths, not a fixed number (1223
+  on one run, 1215 on a later run on the same tree); what is fixed is that the
+  difference is zero;
 - `tests/walkthrough.py` passes all seven steps of the README quick start and
   reconciles 54.0 = 49.0 chat + 5.0 seed;
 - `tests/quota_edge_cases.py`, `tests/log_hygiene.py` and
   `tests/smoke_import.py` pass.
+- `tests/search_smoke.py` passes against a local SearXNG-protocol fixture and
+  fails, as it should, against a backend that is not listening.
 
 The declared interpreter floor was measured separately, on **Python 3.11.18**
 with dependencies from PyPI: `app.py` imports with the four named routes and
@@ -45,6 +50,8 @@ Each check is listed with the behaviour it demonstrates in the table below.
 | `python tests/walkthrough.py` | the README's own quick start, both shapes: smallest config, then seed → retrieve → reconcile `/v1/usage` | 2026-11-29, `ALL PASS` (cost 54.0 = 49.0 chat + 5.0 seed) |
 | `python tests/quota_edge_cases.py` | the debit arithmetic holds at both ends on PostgreSQL: unlimited stays unlimited, finite is exact | 2026-11-29, `ALL PASS` |
 | `python tests/log_hygiene.py` | no check prints the DSN it was given, so a password never reaches a log | 2026-11-29, `ALL PASS` |
+| web search (in `tests/e2e.py` S9, against `tests/fake_search.py`) | set `SEARCH_URL` and a chat turn searches, the model receives the results, and the caller gets them back marked `origin: "search"`; a mixed turn keeps seeded and web sources together; a streamed turn carries them on its single terminal event; with no `SEARCH_URL` the tool is not offered | 2026-11-29, `ALL PASS` in the `generic` and `searxng` contracts |
+| `python tests/search_smoke.py --upstream …` | the same path against a backend you run, exiting non-zero unless a real URL came back and was attributed | 2026-11-29, `ALL PASS` against a SearXNG-protocol fixture; a real SearXNG on Wikipedia was verified separately |
 | seed contract (in `tests/e2e.py` S0c/S3, `tests/e2e_pg.py` last two steps) | a `200` seed is stored before the reply and retrievable on the next turn; a width mismatch is `422` and not billed; a storage failure is `502 storage_unavailable`, carries no database text, and is not billed; and the recovered seed — not an earlier row — is what retrieves | 2026-11-29, `ALL PASS`; the recovered-row assertion was shown to fail when the seed is not written |
 
 What the change set fixes, each with the observation that motivated it:
@@ -447,7 +454,25 @@ Not proven by the checks above:
   run directly in the service's own environment. Isolation depends on the
   deployment (a dedicated Docker network is recommended), and the two tool-name
   families read backwards relative to what they actually do.
-- Web search is not implemented.
+- **Web search is implemented for the `searxng` and `generic` contracts, and
+  not bundled with a backend.** Set `SEARCH_URL` and the model can call a
+  `search` tool; the turn reports what it used with `origin` on every source,
+  so a seeded passage and a freshly fetched page are distinguishable and both
+  are present when a turn needed both. A self-hosted SearXNG needs no adapter
+  (`SEARCH_KIND=searxng`, JSON format enabled server-side); anything else needs
+  one behind the `generic` one-POST contract. With no `SEARCH_URL` the tool is
+  not offered at all.
+
+  What is proven and what is not: `tests/e2e.py` proves the path — tool offered,
+  called, results reaching both the model and the caller, in JSON and SSE, with
+  both contracts and the mixed seeded+web turn — against a deterministic local
+  fixture whose ranking is synthetic. A fixture cannot prove that a real engine
+  answers, so that was checked separately against a real SearXNG instance with
+  the Wikipedia engine on one benign question; that check is an interoperability
+  result about provenance, not about ranking or answer quality. `search_smoke.py`
+  is the way to repeat it against your own backend. SearXNG's own availability,
+  engine choices, and rate limits are the operator's concern; this layer does
+  not retry or cache a failed search, it reports it degraded for that turn.
 - Sticky session routing is not implemented: `_STICK` in `core.py` is read when
   choosing an instance but never written.
 

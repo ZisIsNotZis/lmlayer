@@ -28,6 +28,42 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 app = FastAPI()
 
+
+def _strict_tool_check(messages: list[dict]) -> str | None:
+    """What a strict OpenAI-shaped server rejects, or None when the turn is valid.
+
+    Enabled with `FAKE_STRICT_TOOLS=1`. A permissive fixture answered this round
+    trip while a strict upstream rejected it, so the fixture now enforces the
+    parts the protocol actually requires: every `tool` message names a
+    `tool_call_id` that a preceding assistant `tool_calls` entry declared, and
+    every declared call has exactly one answer.
+    """
+    declared: dict[str, str] = {}
+    answered: set[str] = set()
+    for i, m in enumerate(messages):
+        role = m.get("role")
+        if role == "assistant":
+            for call in m.get("tool_calls") or []:
+                cid = call.get("id")
+                if not cid:
+                    return f"messages[{i}]: assistant tool_calls entry has no id"
+                if call.get("type") != "function" or not (call.get("function") or {}).get("name"):
+                    return f"messages[{i}]: tool_calls entry {cid!r} is not a function call"
+                declared[cid] = call["function"]["name"]
+        elif role == "tool":
+            cid = m.get("tool_call_id")
+            if not cid:
+                return f"messages[{i}]: tool message has no tool_call_id"
+            if cid not in declared:
+                return f"messages[{i}]: tool_call_id {cid!r} matches no preceding tool_calls entry"
+            if m.get("name") and m["name"] != declared[cid]:
+                return f"messages[{i}]: tool name {m['name']!r} does not match the call {declared[cid]!r}"
+            answered.add(cid)
+    missing = set(declared) - answered
+    if missing:
+        return f"tool calls never answered: {sorted(missing)}"
+    return None
+
 DELAY = float(os.environ.get("FAKE_DELAY_MS", "0")) / 1000.0
 EMB_DIM = int(os.environ.get("FAKE_EMB_DIM", "64"))
 
@@ -66,18 +102,85 @@ def _usage_counts(text: str) -> int:
     return max(1, len(_tokens(text)))
 
 
+def _tool_call(body: dict) -> dict | None:
+    """A `search` tool call to emit, or None to answer directly.
+
+    A real model decides this itself. This fake does it when the request offers
+    a `search` tool and the user's wording asks for a lookup, so a test can
+    drive the whole path deterministically: tool offered -> tool called -> the
+    layer runs the search -> the model is called again with the result.
+    """
+    offered = [t for t in (body.get("tools") or []) if (t.get("function") or {}).get("name") == "search"]
+    if not offered:
+        return None
+    last_user = next((m.get("content") or "" for m in reversed(body.get("messages") or []) if m.get("role") == "user"), "")
+    if "SEARCH:" not in last_user:
+        return None
+    query = last_user.split("SEARCH:", 1)[1].strip()
+    if any(m.get("role") == "tool" and m.get("name") == "search" for m in body.get("messages") or []):
+        return None
+    return {"id": f"call_{_seq}", "type": "function", "function": {"name": "search", "arguments": json.dumps({"query": query})}}
+
+
 @app.post("/v1/chat/completions")
 async def chat(req: Request):
     global _seq
     body = await req.json()
     messages = body.get("messages") or []
     last_user = next((m.get("content") or "" for m in reversed(messages) if m.get("role") == "user"), "")
+    if os.environ.get("FAKE_STRICT_TOOLS") == "1":
+        problem = _strict_tool_check(messages)
+        if problem:
+            _state["rejected"] = _state.get("rejected", 0) + 1
+            return JSONResponse({"error": {"message": problem, "type": "invalid_request_error", "code": "tool_schema"}}, 400)
+    call = _tool_call(body)
+    if call:
+        # A tool request carries no content and a `tool_calls` finish reason,
+        # which is what the layer's loop looks for.
+        _seq += 1
+        _state["chat_log"].append({
+            "seq": _seq,
+            "user": req.headers.get("x-user-id", ""),
+            "model": body.get("model"),
+            "last_user": last_user,
+            "roles": [m.get("role") for m in messages],
+            "started_at": time.time(),
+            "ended_at": time.time(),
+            "tool_call": call["function"]["name"],
+        })
+        if body.get("stream"):
+            # A real upstream sends the tool call as SSE deltas with a
+            # `tool_calls` finish reason. Returning plain JSON to a stream
+            # request is a fixture bug, not a product one: the layer would
+            # rightly refuse to parse it as an event stream.
+            async def tool_gen():
+                base = {"id": "fake", "object": "chat.completion.chunk", "model": body.get("model")}
+                yield "data: " + json.dumps(dict(base, choices=[{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]), ensure_ascii=False) + "\n\n"
+                delta = {"tool_calls": [{"index": 0, "id": call["id"], "type": "function", "function": {"name": call["function"]["name"], "arguments": call["function"]["arguments"]}}]}
+                yield "data: " + json.dumps(dict(base, choices=[{"index": 0, "delta": delta, "finish_reason": None}]), ensure_ascii=False) + "\n\n"
+                final = dict(base, choices=[{"index": 0, "delta": {}, "finish_reason": "tool_calls"}], usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}, timings={"cache_n": 0, "prompt_n": 1, "predicted_n": 1, "prompt_ms": 1.0, "predicted_ms": 1.0})
+                yield "data: " + json.dumps(final, ensure_ascii=False) + "\n\n"
+                yield "data: [DONE]\n\n"
+
+            return StreamingResponse(tool_gen(), media_type="text/event-stream")
+        return JSONResponse({
+            "id": "fake",
+            "object": "chat.completion",
+            "model": body.get("model"),
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": None, "tool_calls": [call]}, "finish_reason": "tool_calls"}],
+            "usage": {"prompt_tokens": sum(_usage_counts(m.get("content") or "") for m in messages), "completion_tokens": 1, "total_tokens": sum(_usage_counts(m.get("content") or "") for m in messages) + 1},
+            "timings": {"cache_n": 0, "prompt_n": 1, "predicted_n": 1, "prompt_ms": 1.0, "predicted_ms": 1.0},
+        })
+    # After a search, the instruction is to answer from what the tool returned:
+    # echo the first URL and snippet so a test can check the model saw it.
+    tool_text = next((m.get("content") or "" for m in reversed(messages) if m.get("role") == "tool" and m.get("name") == "search"), "")
     reply = json.dumps(
         {
             "upstream": "fake-chat",
             "turns": sum(1 for m in messages if m.get("role") == "user"),
             "roles": [m.get("role") for m in messages],
             "last": last_user,
+            "tool": tool_text,
         },
         ensure_ascii=False,
         sort_keys=True,

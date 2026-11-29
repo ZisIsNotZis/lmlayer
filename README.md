@@ -173,6 +173,7 @@ docker compose up --build
 - **Safety checks** — regex and optional model-based checks on prompts, responses, and every streamed chunk. Tool arguments and tool output are not checked yet.
 - **Server-side sessions** — conversation history keyed by user and session, with history forking and cache/prompt/generation metrics.
 - **Automatic RAG** — embed the query, retrieve candidates from pgvector or the local NumPy store, rerank them, and inject context into the prompt.
+- **Web search tool** — set `SEARCH_URL` and the model can search; the turn's response lists the pages it used with their URLs, or reports the search as degraded. See *Web search* below.
 - **Tool loop** — Python and Bash tools run as subprocesses with a hard 60-second timeout. The default `python`/`bash` execute inside `docker run --rm ipython/ipython`; the confusingly named `docker/python`/`docker/bash` run directly in the service's own environment, with no isolation.
 - **Quota and cost accounting** — per-user, exponentially decaying scheduling cost plus a quota check *before* any spend, so a spent-out user costs nothing: no embedding, no rerank, no upstream call, and a `402 insufficient_quota`. A user with a finite budget has one turn in flight at a time, so the boundary is the same whether the caller sends turns one at a time or twenty at once. `DEFAULT_QUOTA` is unset by default, meaning no budget and no gate; set a number to meter a user. Cost is known only after a response is metered, so a turn already in flight can cross the line by its own cost — it is a spend brake, not a hard cap. See the boundaries in [`docs/project-status.md`](docs/project-status.md).
 - **Fair scheduling** — a priority lock per model (priority = decayed user cost) and least-busy instance selection per request.
@@ -206,6 +207,62 @@ OpenAI client
 | `tests/smoke_import.py` | Imports the app and asserts the OpenAI-compatible surface |
 | `tests/e2e.py`, `tests/fake_upstream.py` | Loopback end-to-end check with a deterministic fake upstream |
 
+### Web search
+
+Retrieval answers from the corpus you seeded; it cannot answer a question about a page that was published after you seeded it. For that, set `SEARCH_URL` to a search backend and the model gets a `search` tool it can call on its own:
+
+```bash
+SEARCH_URL=http://127.0.0.1:8088 python -m uvicorn app:app
+```
+
+Two backend kinds, chosen by `SEARCH_KIND`:
+
+**`SEARCH_KIND=searxng`** — a self-hosted [SearXNG](https://docs.searxng.org/) instance. This is the shortest path from a checkout to real results: no adapter to write. SearXNG has JSON output off by default, so enable it in `settings.yml`, and pin the engine you want to trust:
+
+```yaml
+use_default_settings:
+  engines:
+    keep_only: [wikipedia]
+general:
+  contact_url: https://search.example.org/contact
+search:
+  formats: [html, json]
+  default_lang: en-US
+engines:
+  - name: wikipedia
+    display_type: [list]
+server:
+  bind_address: 127.0.0.1
+  port: 8088
+  limiter: false
+```
+
+Replace the example contact URL with a page where you can be reached.
+SearXNG's Wikipedia engine requires the operator contact URL. Set your own
+server secret in the instance's configuration.
+
+Then:
+
+```bash
+SEARCH_URL=http://127.0.0.1:8088 SEARCH_KIND=searxng \
+  python tests/search_smoke.py --upstream http://127.0.0.1:8080 --query "Who was Ada Lovelace?"
+```
+
+`tests/search_smoke.py` drives the ordinary chat endpoint once against *your* backend and exits non-zero unless a real page came back and was attributed to the caller, so it works as a deployment gate. It is not a model-quality test: the answer text is not judged, only the provenance. (The release was verified this way against a real SearXNG at `d96f0ec9b` using its Wikipedia engine: one question returned the seeded local passage and `https://en.wikipedia.org/wiki/Ada_Lovelace` together.)
+
+**`SEARCH_KIND=generic`** (the default) — anything else, behind one POST. A small adapter in front of a commercial search API, or your own index:
+
+```
+POST <SEARCH_URL>  {"query": "...", "top": 3}
+ -> {"results": [{"url": "...", "title": "...", "snippet": "..."}]}
+```
+
+When the model calls the tool, the turn's response carries two things the caller can act on. `sources` lists everything the answer was built on, each entry marked with `origin`: a passage you seeded is `"seeded"` (`document` is the name you gave it), and a page fetched on this turn is `"search"` (`document` is its URL, with `title` and `text` alongside). A turn can need both — your internal policy *and* release notes published after you seeded — and then both are present, marked, so you can tell which is which. `search` says whether the turn was `sourced` from a backend, or `degraded` because the backend failed; a degraded turn still answers, reporting the failure rather than erroring.
+
+A streamed turn carries all of this exactly once, on the single chunk with `finish_reason: "stop"` — the event a client stops at. It is not attached to the mid-turn tool call, so a client that stops reading at the first `stop` still has every source.
+
+Without `SEARCH_URL` the tool is not offered to the model at all, so an unconfigured deployment cannot spend a turn on a search that would only fail. `tests/e2e.py` drives this path against a local synthetic backend (`tests/fake_search.py`), in both the `generic` and `searxng` contracts, including the mixed seeded+web turn; no traffic leaves the machine.
+
 ## Configuration
 
 All settings are environment variables. The complete, commented list lives in [`.env.example`](.env.example). The ones you are most likely to change:
@@ -220,6 +277,9 @@ All settings are environment variables. The complete, commented list lives in [`
 | `TIME_FAC` | Fraction of a user's scheduling cost surviving one second (default: a 3600 s half-life) |
 | `SAFE_RE`, `SAFE_MODEL` | Regex safety pattern and optional safety-model endpoint |
 | `TOOL` | Tools exposed to the model (default `python bash`) |
+| `SEARCH_URL` | Endpoint of a search backend; unset means the `search` tool is not offered at all |
+| `SEARCH_KIND` | `searxng` for a self-hosted SearXNG, `generic` for the one-POST contract (default `generic`) |
+| `SEARCH_TOP` | Results returned to the model per search (default `3`) |
 | `PROMPT`, `PROMPT_RAG` | System prompt and RAG prompt template |
 
 ## Development
@@ -237,7 +297,7 @@ pip install openai
 python tests/e2e.py            # --verbose also prints the proxy log
 ```
 
-It needs no database, no real model, and no credential, and nothing leaves `127.0.0.1`. It covers an ordinary turn, explicit users and sessions (including forking), retrieval provenance, streaming, fair queueing under concurrency, and the quota boundary both sequentially and under load. It runs on the in-memory backend, so it says nothing about `db/pg.py`.
+It needs no database, no real model, and no credential, and nothing leaves `127.0.0.1`. It covers an ordinary turn, explicit users and sessions (including forking), retrieval provenance, web search (against the synthetic `tests/fake_search.py`), streaming, fair queueing under concurrency, and the quota boundary both sequentially and under load. It runs on the in-memory backend, so it says nothing about `db/pg.py`.
 
 `tests/e2e_pg.py` covers the PostgreSQL backend: it creates a throwaway database on the server, starts the proxy against it, stops it, starts it again, and asserts that the same explicit session and the same retrieval sources come back; then it drops that database. Nothing it does can reach an existing database or table. It needs a real cluster — see [Persistent storage](#persistent-storage) for the one-command way to get a throwaway one. A pass is one piece of evidence, not a guarantee: the boundaries listed in [`docs/project-status.md`](docs/project-status.md) still apply.
 
@@ -270,7 +330,7 @@ Issues and pull requests are welcome. Keep changes focused, run the smoke check 
 
 **Planned**
 
-- [ ] Web search tool integration
+- [x] Web search tool integration (`SEARCH_URL`; see *Web search*. A SearXNG instance needs no adapter; anything else needs one behind the `generic` contract. The backend itself is not bundled.)
 - [ ] End-to-end tests for the safety pipeline (the safety paths have no end-to-end test yet; retrieval does, in `tests/e2e.py`)
 - [x] PostgreSQL/pgvector backend in an end-to-end check (`tests/e2e_pg.py`, needs a real cluster; one version pair is covered)
 - [ ] Sticky session routing — `_STICK` is declared and read, but nothing ever writes to it

@@ -37,6 +37,9 @@ class Message(TypedDict):
     reasoning_content: NotRequired[str]
     tool_calls: NotRequired[list[Tool]]
     name: NotRequired[str]
+    # Required on a `tool` message that answers a call: a strict upstream
+    # rejects the continuation without it.
+    tool_call_id: NotRequired[str]
 
 
 class ChatRequest(TypedDict):
@@ -280,6 +283,113 @@ _CHUNK = int(getenv('CHUNK', 1024))
 _EMBEDDING = int(getenv('EMBEDDING', 5))
 _RERANK = int(getenv('RERANK', 2))
 _TOOL = getenv('TOOL', 'python bash').split()
+# URL of an OpenAI-compatible rerank-shaped search service, e.g. an instance of
+# `tests/fake_search.py`. Empty (the default) means the `search` tool is not
+# offered to the model at all, so an unconfigured deployment never advertises a
+# tool that would only fail.
+_SEARCH_URL = getenv('SEARCH_URL', '')
+# Which backend `SEARCH_URL` names. `generic` is the one-POST contract below;
+# `searxng` is a self-hosted SearXNG with JSON enabled, which needs no adapter
+# code because its result shape is fixed and documented. Anything else needs
+# its own adapter in front of `search`.
+_SEARCH_KIND = getenv('SEARCH_KIND', 'generic').lower()
+# How many results one `search` call may return after reduction.
+_SEARCH_TOP = int(getenv('SEARCH_TOP', 3))
+
+
+def searchResult(raw: dict, query: str, top: int) -> dict:
+    """Reduce a search service response to what a caller can attribute.
+
+    Kept separate from the HTTP call so the reduction is testable without a
+    server, and so the shape a model sees is one thing rather than whatever the
+    service happened to return. `results` carries at most `top` entries, each
+    with a `url` (may be empty when the service gave none, and then it is
+    reported as such rather than invented), a `title`, and a `snippet`. `sourced`
+    is false when nothing usable came back, which is what lets a caller tell "no
+    result" apart from "a result with an empty field".
+    """
+    rows = raw.get('results') or []
+    results = [{
+        'url': str(i.get('url') or ''),
+        'title': str(i.get('title') or ''),
+        'snippet': str(i.get('snippet') or i.get('text') or ''),
+    }for i in rows[:max(0, top)]]
+    return {
+        'query': query,
+        'results': results,
+        'sourced': any(i['url'] or i['snippet'] for i in results),
+    }
+
+
+def searxngResult(raw: dict, query: str, top: int) -> dict:
+    """Map a SearXNG JSON answer onto `searchResult`'s shape.
+
+    SearXNG returns `{"results": [{"url", "title", "content", ...}]}`; the
+    snippet field is `content`, not `snippet`, so it is renamed here rather
+    than special-cased in the caller.
+    """
+    rows = [
+        {'url': i.get('url'), 'title': i.get('title'), 'snippet': i.get('content')}
+        for i in raw.get('results') or []
+    ]
+    return searchResult({'results': rows}, query, top)
+
+
+async def search(query: str, top: int) -> dict:
+    """Run one search and return `searchResult`'s reduced shape.
+
+    Two transports, chosen by `SEARCH_KIND`. `generic` (the default) is one
+    predictable contract: `POST <SEARCH_URL>` with `{"query", "top"}`,
+    answering `{"results": [{"url", "title", "snippet"}]}` — point it at a
+    self-hosted index or a commercial API adapter. `searxng` is a self-hosted
+    SearXNG with the JSON format enabled, addressed as `GET <url>/search`; that
+    needs no adapter at all, which is the shortest path from a checkout to a
+    real search. A failing search is reported, not raised: a chat turn that
+    asked for a search should still be able to answer without one, and the
+    caller is told it was `degraded`.
+    """
+    try:
+        if _SEARCH_KIND == 'searxng':
+            # `format=json` must be enabled server-side (`search.formats` in
+            # SearXNG's settings.yml), or SearXNG answers 403 to this call.
+            rsp = await CLIENT.get(_SEARCH_URL.rstrip('/') + '/search', params={'q': query, 'format': 'json'})
+            rsp.raise_for_status()
+            return searxngResult(rsp.json(), query, top)
+        rsp = await CLIENT.post(_SEARCH_URL, json={'query': query, 'top': top})
+        rsp.raise_for_status()
+        return searchResult(rsp.json(), query, top)
+    except HTTPError as exc:
+        # The type, never the URL or the body: an error may echo either.
+        return {'query': query, 'results': [], 'sourced': False, 'degraded': True, 'error': type(exc).__name__}
+    except (JSONDecodeError, ValueError) as exc:
+        return {'query': query, 'results': [], 'sourced': False, 'degraded': True, 'error': type(exc).__name__}
+
+
+def toolTable() -> dict:
+    """The tools this deployment offers, including `search` when configured."""
+    table = dict(TOOL)
+    if _SEARCH_URL:
+        table['search'] = Tool(type='function', function=Function(
+            name='search',
+            program='',  # handled in-process; see `runTool`
+            description=f'Search the web for `query` and return up to {_SEARCH_TOP} results with url, title and snippet. Use it for facts that may have changed recently.',
+            parameters=Parameters(type='object', properties={'query': Property(type='string', description='What to search for.')}, required=['query']),
+            arguments='',
+        ))
+    return table
+
+
+async def runTool(name: str, arguments: str) -> str:
+    """Execute a tool call and return the text the model sees as the result."""
+    if name == 'search':
+        try:
+            query = str((loads(arguments) or {}).get('query') or '')
+        except (JSONDecodeError, ValueError):
+            query = ''
+        if not query:
+            return dumps({'query': '', 'results': [], 'sourced': False, 'degraded': True, 'error': 'missing query'}, separators=(',', ':'), ensure_ascii=False)
+        return dumps(await search(query, _SEARCH_TOP), separators=(',', ':'), ensure_ascii=False)
+    return dumps(await doTool(name, **loads(arguments)), separators=(',', ':'), ensure_ascii=False)
 
 
 def budgetGate(userId: str) -> Semaphore:
@@ -383,7 +493,10 @@ async def _chat(userId: str, headers: dict[str, str], req: ChatRequest) -> Async
                     # ranking quality, not the retrieved context itself.
                     if isinstance(exc, HTTPError):
                         print('rerank degraded:', repr(exc))
-            sources = documents
+            # `origin` is what lets a caller tell a passage it seeded from a
+            # page a search fetched on this turn; both use `document` for the
+            # provenance, which for a web result is its URL.
+            sources = [{**i, 'origin': 'seeded'} for i in documents]
             if len(documents):
                 userMsg = _PROMPT_RAG.format(user=userMsg, RAG='\n\n'.join(i['text'] for i in documents))
         except HTTPException as exc:
@@ -402,17 +515,39 @@ async def _chat(userId: str, headers: dict[str, str], req: ChatRequest) -> Async
             # degradation; the reply says so in `retrieval`.
             retrieval = {'degraded': True, 'error': type(exc).__name__}
             print('retrieval degraded:', repr(exc))
+    # Web results, when the model asked the `search` tool to run. Kept apart
+    # from `retrieval` (the operator's own corpus) so a caller can tell a
+    # passage it seeded from a page that was just fetched, and each entry says
+    # which it is in `origin`.
+    searchInfo: dict | None = None
+    # Web results, kept apart from the operator's `sources` so a turn that used
+    # both reports both. One answer can genuinely need a seeded policy and a
+    # page published after the seed, and dropping either leaves the caller
+    # unable to tell what the answer was built on.
+    searchSources: list[dict] = []
     if lock := _LOCK[model].acquire(addCost(userId)):
         await lock
     url = max([i for i, j in MODEL[model]['instances'].items()if j], key=lambda i: _STICK.get((model, i, userId, session), 0)+MODEL[model]['instances'][i])
     MODEL[model]['instances'][url] -= 1
     try:
         req['messages'] = [Message(role='system', content=MODEL[model].get('prompt', _PROMPT))] + sum(([Message(role=i.role, content=i.userMsg), Message(role='assistant', content=i.content)]for i in messages), []) + [{'role': 'user', 'content': userMsg}]
-        req['tools'] = [TOOL[i] for i in _TOOL]
+        # `search` is added by `toolTable()` only when `SEARCH_URL` is set, so an
+        # unconfigured deployment never advertises a tool that cannot work.
+        _tools = toolTable()
+        req['tools'] = [*[TOOL[i] for i in _TOOL], *([_tools['search']] if 'search' in _tools else [])]
         while True:
             rsp: ChatResponse = ChatResponse(choices=[])
-            tool = ''
-            arguments = ''
+            # The tool call this iteration asked for. `id` is not optional: a
+            # strict OpenAI-shaped server rejects the `tool` message that answers
+            # it without a matching `tool_call_id`, which turned an ordinary tool
+            # turn into a 500 on such a server.
+            call = {'id': '', 'name': '', 'arguments': ''}
+            # The terminal frame of this iteration, held back until the loop
+            # knows whether the turn continues. A client stops reading at the
+            # first terminal frame, so forwarding a `tool_calls` frame (or a
+            # `stop` from an iteration that then asked for a tool) left it with
+            # a partial answer and no provenance.
+            pending: dict | None = None
             print(url+'/v1/chat/completions', req)
             if req.get('stream'):
                 message = Message(role='')
@@ -433,26 +568,22 @@ async def _chat(userId: str, headers: dict[str, str], req: ChatRequest) -> Async
                                     raise HTTPException(422, 'unsafe')
                                 task.append(Task(safeChk(content)))
                             if tool_calls := message.get('tool_calls'):
-                                tool += tool_calls[0]['function']['name']
-                                arguments += tool_calls[0]['function']['arguments']
+                                for piece in tool_calls:
+                                    call['id'] = piece.get('id') or call['id']
+                                    function = piece.get('function') or {}
+                                    call['name'] += function.get('name') or ''
+                                    call['arguments'] += function.get('arguments') or ''
                             for i in task:
                                 if i.done() and i.exception():
                                     await i
-                            if retrieval is not None and rsp.get('choices') and rsp['choices'][0].get('finish_reason'):
-                                rsp['sources'] = sources
-                                rsp['retrieval'] = retrieval
-                                sources = []
-                            yield rsp
+                            if (rsp.get('choices') or [{}])[0].get('finish_reason'):
+                                pending = rsp
+                            else:
+                                yield rsp
                     except JSONDecodeError:
                         pass
                 await gather(*task)
-                if retrieval is not None and sources:
-                    # No terminating chunk carried `finish_reason`, so the
-                    # caller has no way to see provenance otherwise. Emit one
-                    # well-formed chunk rather than a `choices: []` frame that
-                    # strict OpenAI clients may reject.
-                    yield {'object': 'chat.completion.chunk', 'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}], 'sources': sources, 'retrieval': retrieval}
-                print(reasoning_content, content, tool, arguments)
+                print(reasoning_content, content, call['name'], call['arguments'])
             else:
                 httpRsp = await CLIENT.post(url+'/v1/chat/completions', headers=headers, json=req)
                 if req['messages'][-1]['role'] == 'user':
@@ -464,8 +595,11 @@ async def _chat(userId: str, headers: dict[str, str], req: ChatRequest) -> Async
                 content = _SAFE_RE.sub('', message.get('content') or '')
                 await safeChk(content)
                 if tool_calls := message.get('tool_calls'):
-                    tool = tool_calls[0]['function']['name']
-                    arguments = tool_calls[0]['function']['arguments']
+                    call = {
+                        'id': tool_calls[0].get('id') or '',
+                        'name': tool_calls[0]['function']['name'],
+                        'arguments': tool_calls[0]['function']['arguments'],
+                    }
             timings = rsp.get('timings', Timings())
             usage = rsp.get('usage', Usage())
             predicted_n = timings.get('predicted_n', usage.get('completion_tokens', 0))
@@ -475,10 +609,55 @@ async def _chat(userId: str, headers: dict[str, str], req: ChatRequest) -> Async
             await charge(userId, cost)
             totalCost += cost
             rsp['cost'] = totalCost
+            if call['name']:
+                try:
+                    userMsg = await runTool(call['name'], call['arguments'])
+                except Exception:
+                    userMsg = format_exc()
+                if call['name'] == 'search' and not searchInfo:
+                    # A search answer is only attributable if the caller can see
+                    # where it came from. The tool result is what the model
+                    # reads; this is what the *caller* receives. A degraded
+                    # search is reported as degraded, with no fabricated URL.
+                    try:
+                        found = loads(userMsg)
+                    except (JSONDecodeError, ValueError):
+                        found = {'query': '', 'results': [], 'sourced': False, 'degraded': True, 'error': 'unparsable tool result'}
+                    searchInfo = {'query': found.get('query', ''), 'sourced': bool(found.get('sourced'))}
+                    if found.get('degraded'):
+                        searchInfo['degraded'] = True
+                        searchInfo['error'] = found.get('error')
+                    searchSources = [{
+                        'document': i['url'],
+                        'text': i['snippet'],
+                        'score': None,
+                        'title': i['title'],
+                        'origin': 'search',
+                    }for i in found.get('results') or []]
+                # The assistant turn that asked, then the answering result. The
+                # protocol needs both, and the result must name the call.
+                req['messages'].append(Message(
+                    role='assistant',
+                    content=message.get('content'),
+                    tool_calls=[{
+                        'id': call['id'],
+                        'type': 'function',
+                        'function': {'name': call['name'], 'arguments': call['arguments']},
+                    }],
+                ))
+                req['messages'].append(Message(role='tool', name=call['name'], tool_call_id=call['id'], content=userMsg))
+                continue
+            # The turn is over. This is the only frame a caller sees as terminal,
+            # and the only one carrying provenance.
+            # Persist the exchange here, once, when the turn is over — not per
+            # loop iteration. Writing it inside the loop stored the tool-calling
+            # exchange under whatever role the last message had (a `tool`
+            # message), and replaying that history later produced a `tool`
+            # message with no `tool_call_id`, which a strict upstream rejects.
             spawn(addMessages(DbMessage(
                 user=userId,
                 session=session,
-                role=req['messages'][-1]['role'],
+                role='user',
                 userMsg=storedMsg,
                 reasoning_content=reasoning_content,
                 content=content,
@@ -488,23 +667,31 @@ async def _chat(userId: str, headers: dict[str, str], req: ChatRequest) -> Async
                 cost=cost,
                 prompt_ms=timings.get('prompt_ms', 0.),
                 predicted_ms=timings.get('predicted_ms', 0.),
-                tool=tool,
-                arguments=arguments,
+                tool=call['name'],
+                arguments=call['arguments'],
             )))
-            if tool:
-                try:
-                    userMsg = dumps(await doTool(tool, **loads(arguments)), separators=(',', ':'), ensure_ascii=False)
-                except Exception:
-                    userMsg = format_exc()
-                req['messages'].append(message)
-                req['messages'].append(Message(role='tool', name=tool, content=userMsg))
-            else:
-                if not req.get('stream'):
+            if req.get('stream'):
+                if pending is not None or retrieval is not None or searchInfo:
+                    if pending is None:
+                        # The upstream sent no terminal frame at all. Emit one
+                        # well-formed chunk rather than a `choices: []` frame
+                        # that strict OpenAI clients may reject.
+                        pending = {'object': 'chat.completion.chunk', 'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}]}
+                    pending['sources'] = sources + searchSources
                     if retrieval is not None:
-                        rsp['sources'] = sources
+                        pending['retrieval'] = retrieval
+                    if searchInfo:
+                        pending['search'] = searchInfo
+                    yield pending
+            else:
+                if retrieval is not None or searchInfo:
+                    rsp['sources'] = sources + searchSources
+                    if retrieval is not None:
                         rsp['retrieval'] = retrieval
-                    yield rsp
-                break
+                    if searchInfo:
+                        rsp['search'] = searchInfo
+                yield rsp
+            break
     finally:
         MODEL[model]['instances'][url] += 1
         _LOCK[model].release()

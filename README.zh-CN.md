@@ -173,6 +173,7 @@ docker compose up --build
 - **安全校验**——对用户输入、模型输出和每个流式分块做正则检查，可选接入安全模型。工具参数和工具输出目前不做校验。
 - **服务端会话**——按用户和会话保存历史，支持会话分叉，并记录缓存、Prompt、生成等指标。
 - **自动 RAG**——先嵌入查询，从 pgvector 或本地 NumPy 存储中召回候选，再重排并注入 Prompt。
+- **联网搜索工具**——设置 `SEARCH_URL` 后模型可以搜索；本轮响应会列出它用到的页面及链接，搜索失败时则报告为降级。见下文“联网搜索”。
 - **工具循环**——Python 和 Bash 工具以子进程方式执行，硬超时 60 秒。默认的 `python`/`bash` 跑在 `docker run --rm ipython/ipython` 容器里；命名恰好相反的 `docker/python`/`docker/bash` 则直接跑在服务自身所在的环境里，没有任何隔离。
 - **配额与成本记账**——按用户累计成本（指数衰减）作为调度优先级，并在任何开销发生**之前**检查配额，所以余额耗尽的用户不会产生任何成本：不发嵌入、不重排、不请求上游，直接返回 `402 insufficient_quota`。配额有限的用户同一时刻只有一轮请求在途，因此无论调用方是一轮一轮发还是二十轮同时发，边界都一致。`DEFAULT_QUOTA` 默认不设置，即不限额度、也不启用这道闸；设成数字才开始计量。成本要等响应计量后才确定，所以在途的那一轮仍可能按自身成本越过余额——它是消费刹车，不是硬上限。边界见 [`docs/project-status.md`](docs/project-status.md)。
 - **公平调度**——每个模型一把优先锁（优先级即该用户衰减后的成本），并按实例空闲程度选择上游。
@@ -206,6 +207,61 @@ OpenAI 客户端
 | `tests/smoke_import.py` | 导入应用并断言 OpenAI 兼容表面存在 |
 | `tests/e2e.py`、`tests/fake_upstream.py` | 基于回环地址与确定性假上游的端到端检查 |
 
+### 联网搜索
+
+检索只能回答你已经写入的语料；它无法回答一个在你写入之后才发布的页面。要覆盖这种情况，把 `SEARCH_URL` 指向一个搜索后端，模型就会拿到一个可以自行调用的 `search` 工具：
+
+```bash
+SEARCH_URL=http://127.0.0.1:8088 SEARCH_KIND=searxng python -m uvicorn app:app
+```
+
+后端有两种，由 `SEARCH_KIND` 选择：
+
+**`SEARCH_KIND=searxng`**——自建 [SearXNG](https://docs.searxng.org/)。这是从一份检出到真实结果最短的路：不需要你写适配器。SearXNG 默认不输出 JSON，所以要在 `settings.yml` 里打开，并固定你信任的引擎：
+
+```yaml
+use_default_settings:
+  engines:
+    keep_only: [wikipedia]
+general:
+  contact_url: https://search.example.org/contact
+search:
+  formats: [html, json]
+  default_lang: en-US
+engines:
+  - name: wikipedia
+    display_type: [list]
+server:
+  bind_address: 127.0.0.1
+  port: 8088
+  limiter: false
+```
+
+请把示例联系方式替换成可以联系到你的网页。SearXNG 的 Wikipedia 引擎需要此项。
+另外在实例配置中设置自己的服务密钥。
+
+然后用一条命令验证你自己的后端：
+
+```bash
+SEARCH_URL=http://127.0.0.1:8088 SEARCH_KIND=searxng \
+  python tests/search_smoke.py --upstream http://127.0.0.1:8080 --query "Who was Ada Lovelace?"
+```
+
+`tests/search_smoke.py` 会对**你的**后端走一遍普通聊天入口；只有真的拿到一个页面并归属给了调用方，它才返回 0，所以可以直接当部署门禁。它不是模型质量测试：只看来源，不评判回答文字。
+
+**`SEARCH_KIND=generic`**（默认）——其他任何后端，一个 POST：
+
+```
+POST <SEARCH_URL>  {"query": "...", "top": 3}
+ -> {"results": [{"url": "...", "title": "...", "snippet": "..."}]}
+```
+
+模型调用该工具后，本轮响应给调用方两样可用的东西。`sources` 列出回答所依据的全部材料，每项都带 `origin`：你写入的段落是 `"seeded"`（`document` 是你给的名字），本轮抓取的网页是 `"search"`（`document` 就是 URL，另有 `title` 与 `text`）。一轮对话可能两者都需要——你的内部策略加上写入之后才发布的发布说明——这时两者都在，并各自标注，你能分清哪个是哪个。`search` 表明这一轮是否真的从后端取到了结果（`sourced`），或者因为后端失败而降级（`degraded`）；降级时本轮照常回答，只报告失败而不报错。
+
+流式的一轮只在**一个**带 `finish_reason: "stop"` 的分块上携带这些信息——也就是客户端会停下来的那个事件。它不会被挂到轮次中间的工具调用上，所以读到第一个 `stop` 就停的客户端也拿得到全部来源。
+
+不设置 `SEARCH_URL` 时，工具根本不会提供给模型，未配置的部署不会把一轮花在必然失败的搜索上。`tests/e2e.py` 用本地合成后端（`tests/fake_search.py`）跑通这条路径，覆盖 `generic` 与 `searxng` 两种契约，以及检索与联网混合的一轮；不产生任何外部流量。
+
 ## 配置
 
 所有配置都走环境变量，完整带注释的列表见 [`.env.example`](.env.example)。最常改的几个：
@@ -220,6 +276,9 @@ OpenAI 客户端
 | `TIME_FAC` | 用户调度成本每秒保留的比例（默认等价于 3600 秒半衰期） |
 | `SAFE_RE`、`SAFE_MODEL` | 安全正则与可选的安全模型端点 |
 | `TOOL` | 暴露给模型的工具，默认 `python bash` |
+| `SEARCH_URL` | 搜索后端地址；不设置则完全不向模型提供 `search` 工具 |
+| `SEARCH_KIND` | `searxng` 表示自建 SearXNG，`generic` 表示单 POST 契约（默认 `generic`） |
+| `SEARCH_TOP` | 每次搜索返回给模型的结果数，默认 `3` |
 | `PROMPT`、`PROMPT_RAG` | 系统提示词与 RAG 提示词模板 |
 
 ## 开发
@@ -237,7 +296,7 @@ pip install openai
 python tests/e2e.py            # 加 --verbose 会输出代理日志
 ```
 
-它不需要数据库、真实模型或凭据，所有流量都不离开 `127.0.0.1`。覆盖：一次普通对话、显式用户与会话（含会话分叉）、检索来源、流式输出、并发下的公平排队，以及串行与并发两种情形下的配额边界。它跑在内存后端上，因此不能说明 `db/pg.py` 的任何事情。
+它不需要数据库、真实模型或凭据，所有流量都不离开 `127.0.0.1`。覆盖：一次普通对话、显式用户与会话（含会话分叉）、检索来源、联网搜索（针对本地合成后端 `tests/fake_search.py`）、流式输出、并发下的公平排队，以及串行与并发两种情形下的配额边界。它跑在内存后端上，因此不能说明 `db/pg.py` 的任何事情。
 
 `tests/e2e_pg.py` 覆盖 PostgreSQL 后端：在实例上新建一个一次性数据库，让代理连它，先启动、停掉、再启动，断言同一显式会话和同一批检索来源仍然回来，最后只删这个库。它碰不到任何已有的库或表。它需要一个真实实例——见上文「使用持久化存储」里的一行命令。通过只是一项证据，不是保证：[`docs/project-status.md`](docs/project-status.md) 里列的边界依然成立。
 
@@ -264,7 +323,7 @@ python tests/e2e.py            # 加 --verbose 会输出代理日志
 
 **计划中**
 
-- [ ] 联网搜索工具
+- [x] 联网搜索工具（`SEARCH_URL`，见“联网搜索”。自建 SearXNG 不需要适配器；其他后端需要在 `generic` 契约后面放一个适配器。后端本身不随项目提供。）
 - [ ] 安全流水线的端到端测试（检索已有 `tests/e2e.py` 覆盖）
 - [x] 在端到端检查里覆盖 PostgreSQL/pgvector 后端（`tests/e2e_pg.py`，需要真实实例；只覆盖了一组版本）
 - [ ] 粘性会话路由——`_STICK` 只有读取，没有任何地方写入
