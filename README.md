@@ -173,13 +173,7 @@ To run the check against a server you already have, set `LMLAYER_PG_BASE` yourse
 
 ### Docker Compose
 
-```bash
-cp .env.example .env
-# Edit .env: DB and MODEL hosts must be reachable from inside the container.
-docker compose up --build
-```
-
-`.env.example` is written for a host-run process (`127.0.0.1`). When using Compose, set the database host to `db` and upstream hosts to addresses the container can reach.
+The backend services use private networks. Start with the [Compose variant of the private deployment guide](docs/private-deployment.md#3-compose-variant-not-container-tested) to configure `.env.private`, attach your authenticated gateway, and start the stack. Image build and runtime checks still need a container engine.
 
 ## What it can do now
 
