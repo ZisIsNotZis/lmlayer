@@ -5,6 +5,7 @@ and captured stdout/stderr. The `TOOL` table provides schema-like metadata used 
 """
 
 from asyncio import create_subprocess_exec, wait_for
+from os import environ, getenv
 from typing import TypedDict
 
 
@@ -68,12 +69,20 @@ def toolArgv(tool: str, arg: str) -> list[str]:
     return TOOL[tool]['function']['program'].split() + [arg]
 
 
+def toolEnv() -> dict[str, str]:
+    """Forward the runtime environment explicitly needed by an opted-in tool."""
+    names = {'PATH', 'HOME', 'LANG', 'LC_ALL', 'TZ', 'TERM', 'TMPDIR', 'USER', 'LOGNAME', 'SHELL', 'PWD'}
+    names.update(i.strip().upper() for i in getenv('TOOL_ENV_PASS', '').split(',') if i.strip())
+    return {k: v for k, v in environ.items() if k.upper() in names}
+
+
 async def doTool(tool: str, arg: str) -> dict[str, int | str]:
     """Execute a configured tool program with `arg` and capture output.
 
     Returns a dict with keys: `code` (exit code or 'timeout'), `stdout`, and `stderr`.
+    The subprocess gets `toolEnv()`, not this service's whole environment.
     """
-    process = await create_subprocess_exec(*toolArgv(tool, arg), stdout=-1, stderr=-1)
+    process = await create_subprocess_exec(*toolArgv(tool, arg), stdout=-1, stderr=-1, env=toolEnv())
     assert process.stdout and process.stderr
     try:
         res = await wait_for(process.wait(), 60)

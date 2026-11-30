@@ -151,9 +151,21 @@ async def debitQuota(userId: str, cost: float, defaultQuota: float) -> float:
 
 
 async def getMessages(user: str, sessionId: str) -> list[DbMessage]:
-    """Return list of `DbMessage` for a user/session ordered by creation time."""
+    """Return list of `DbMessage` for a user/session ordered by creation time.
+
+    `sessionId` is always the text `core.sessionId` produced, never the raw
+    body value: this column is a `varchar`, so an integer id compared against
+    it answered a bare `500` while the in-memory backend accepted the same
+    request.
+
+    `create_at` is `now()`, which is the *transaction* start time, so rows
+    written together share it exactly - the copies a `sessionFork` inserts are
+    one batch, and ordering by time alone replayed them in whatever order the
+    planner happened to return. `id` is the insertion order, so it breaks the
+    tie and makes replay deterministic.
+    """
     async with _MAKER() as session:
-        return list((await session.scalars(select(DbMessage).where(DbMessage.user == user, DbMessage.session == sessionId).order_by(DbMessage.create_at))).all())
+        return list((await session.scalars(select(DbMessage).where(DbMessage.user == user, DbMessage.session == sessionId).order_by(DbMessage.create_at, DbMessage.id))).all())
 
 
 def addMessages(*messages: DbMessage) -> Coroutine:

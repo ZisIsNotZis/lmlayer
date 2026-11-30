@@ -16,27 +16,29 @@
 
 ## 快速开始
 
-需要 Python 3.11+ 和至少一个 OpenAI 兼容上游。PostgreSQL + pgvector 是可选的；未设置 `DB` 时，`lmlayer` 会使用内存中的 NumPy 后端。只有默认的 `python`/`bash` 工具需要 Docker。
+**单应用接入。** 把代理放在应用或网关后面，通过回环接口访问。网关先认证用户，再写入已认证的 `x-user-id`。按应用需求开启接口和功能。下面的启动命令关闭部署工具、联网搜索和应用回调。 [接入与复验](docs/first-application.md)
+
+需要 Python 3.11+ 和至少一个 OpenAI 兼容上游。PostgreSQL + pgvector 是可选的；未设置 `DB` 时，`lmlayer` 会使用内存中的 NumPy 后端。如显式开启部署侧的标准 `python` 或 `bash` 工具，需要 Docker。
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-uvicorn app:app --host 0.0.0.0 --port 8000
+TOOL= SEARCH_URL= APP_TOOL_URL= uvicorn app:app --host 127.0.0.1 --port 8000
 ```
 
 默认配置下，对话、嵌入和重排上游分别位于 `http://localhost:8080`、`:8081`、`:8082`。要换成别的地址，设置 `MODEL`：
 
 ```bash
 MODEL='{"qwen":{"cost":0,"instances":{"http://localhost:8080":1}},"qwenEmb":{"cost":0,"instances":{"http://localhost:8081":1},"embedding":true},"qwenRank":{"cost":0,"instances":{"http://localhost:8082":1},"rerank":true}}' \
-uvicorn app:app --host 0.0.0.0 --port 8000
+TOOL= SEARCH_URL= APP_TOOL_URL= uvicorn app:app --host 127.0.0.1 --port 8000
 ```
 
 **只有对话服务？** 只列这一个模型。这是能跑通请求的最小配置：
 
 ```bash
 MODEL='{"qwen":{"cost":0,"instances":{"http://localhost:8080":1}}}' \
-uvicorn app:app --host 0.0.0.0 --port 8000
+TOOL= SEARCH_URL= APP_TOOL_URL= uvicorn app:app --host 127.0.0.1 --port 8000
 ```
 
 检索默认开启（`EMBEDDING=5`），每轮都会尝试。没有服务能提供它时，回答仍会照常返回，只是不带检索上下文，并在响应里说明原因：没列嵌入模型时为 `"retrieval": {"degraded": true, "error": "NotConfigured"}`；列了但连不上则为 `{"degraded": true, "error": "ConnectError"}`。两者都不是 `500`。完全不想尝试检索的话，用 `EMBEDDING=0` 启动。

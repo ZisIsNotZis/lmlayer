@@ -45,10 +45,10 @@ class Message(TypedDict):
 class ChatRequest(TypedDict):
     model: NotRequired[str]
     messages: list[Message]
-    session: NotRequired[str]
+    session: NotRequired[str | int | float | bool | None]
     stream: NotRequired[bool]
     tools: NotRequired[list[Tool]]
-    sessionFork: NotRequired[str]
+    sessionFork: NotRequired[str | int | float | bool | None]
     embeddingModel: NotRequired[str]
     embedding: NotRequired[int]
     rerankModel: NotRequired[str]
@@ -117,6 +117,71 @@ class RerankResponse(TypedDict):
     results: list[RerankResult]
     usage: NotRequired[Usage]
     cost: float
+
+
+def sessionId(value: object, field: str = 'session') -> str:
+    """Normalize a request's session id to the one form both stores key on.
+
+    The in-memory backend keys a dict, so it accepted any hashable value the
+    JSON body could carry; PostgreSQL compares against a `varchar` column. The
+    same ordinary request therefore had two behaviours: `"session": 7`
+    answered `200` in memory and a bare `500 text/plain` on PostgreSQL.
+    Normalize both read and write keys before they reach either backend.
+
+    `bool` is deliberately folded to text rather than to `1`/`0`: `true` is not
+    an id any client means, and calling it `1` would quietly merge it with the
+    session named `1`.
+    """
+    if value is None:
+        return ''
+    if isinstance(value, str):
+        if '\x00' in value:
+            raise HTTPException(422, f'unsupport: `{field}` must not contain NUL')
+        return value
+    if isinstance(value, bool):
+        return 'true' if value else 'false'
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        # `7.0` and `7` are the same id, and JSON has one number type. `repr`
+        # keeps the value exact for ids that are not integers.
+        return str(int(value)) if value.is_integer() else repr(value)
+    raise HTTPException(422, f"unsupport: `{field}` must be a string, not " + type(value).__name__)
+
+
+def forkCopy(messages: list[DbMessage], session: str) -> list[DbMessage]:
+    """Copy a session's stored exchange into `session` as new rows.
+
+    A fork has to *add* copies. The version this replaces relabelled the rows
+    `getMessages` had just returned (`i.session = sessionFork`) and handed them
+    to `addMessages`, which on PostgreSQL is one `add_all()`: SQLAlchemy saw
+    loaded instances with existing primary keys and treated the write as an
+    `UPDATE`, so the source conversation was moved into the fork instead of
+    copied from it. Measured on a real PostgreSQL 18.6: a two-turn source read
+    back as 0 turns after its fork, while the in-memory backend kept it - the
+    opposite of what `README` promises (`sessionFork` copies the history and
+    leaves the source untouched). A fresh instance with an unset `id` is an
+    `INSERT`, and the source rows are never touched.
+
+    Only the data columns are copied. Copying the primary key too is what made
+    the old write an `UPDATE`; `create_at` is regenerated from the default.
+    """
+    return [DbMessage(
+        user=i.user,
+        session=session,
+        role=i.role,
+        userMsg=i.userMsg,
+        reasoning_content=i.reasoning_content,
+        content=i.content,
+        cache_n=i.cache_n,
+        prompt_n=i.prompt_n,
+        predicted_n=i.predicted_n,
+        cost=i.cost,
+        prompt_ms=i.prompt_ms,
+        predicted_ms=i.predicted_ms,
+        tool=i.tool,
+        arguments=i.arguments,
+    ) for i in messages]
 
 
 def addCost(user: str, cost: float = 0.) -> float:
@@ -265,6 +330,22 @@ _STICK = dict[tuple[str, str, str, str], float]()
 #    • Provide a “Source” line listing the passage identifiers.
 # 6) If multiple interpretations are possible, ask a clarifying question.
 _PROMPT = getenv('PROMPT', 'You are a helpful assistant')
+# Whether a chat turn keeps the messages the *caller* already had, instead of
+# only its last user message. Sessions live server-side here, which is why the
+# body's earlier messages were dropped: after a tool round trip this layer is
+# the one holding the assistant and `tool` messages, so keeping them is right.
+# But that rule also throws away a caller's own `system` prompt and a
+# client-side conversation, silently — an SDK client that sends its
+# instructions in `messages[0]` gets a 200 and an answer written without them.
+#
+# `drop` (the default) keeps the previous behaviour and is the documented,
+# tested shape: server-side history, `system` chosen by the deployment. `carry`
+# keeps everything the caller sent except the last user message, which is
+# still rebuilt with retrieval context; the deployment's `system` message is
+# replaced by the caller's when the caller sent one. Either way the answer
+# reports what happened (`request.messages`, `request.used`, `carried`), so a
+# caller that expected its prompt to be used can see that it was not.
+_CARRY = getenv('CARRY_MESSAGES', 'drop').lower() == 'carry'
 # User Query:
 # ```
 # {user}
@@ -327,6 +408,40 @@ _SEARCH_URL = getenv('SEARCH_URL', '')
 _SEARCH_KIND = getenv('SEARCH_KIND', 'generic').lower()
 # How many results one `search` call may return after reduction.
 _SEARCH_TOP = int(getenv('SEARCH_TOP', 3))
+# Where the *calling application's* own tools live. An application that already
+# has tools (order lookup, a ticket search, an internal API) talks to this layer
+# as an OpenAI client and sends `tools` in the body. Those definitions used to be
+# discarded here: `req['tools']` was overwritten with the operator's own table,
+# the model was never shown the application's functions, and a model that
+# answered with an application tool name got `ToolNotEnabled` — the tool loop
+# only ever ran the layer's `python`/`bash`/`search`. With `APP_TOOL_URL` set,
+# the caller's tool definitions are forwarded to the model unchanged, and a call
+# to one is executed by POSTing `{"name", "arguments"}` to this URL and handing
+# the JSON answer back to the model as the tool result. Empty (the default) keeps
+# the previous behaviour, so an unconfigured deployment never advertises a tool
+# it cannot run; a caller that sends `tools` to such a deployment is refused
+# rather than silently ignored (see `_chat`).
+_APP_TOOL_URL = getenv('APP_TOOL_URL', '')
+# Timeout for one application-tool call, in seconds. The layer's own tools get
+# 60 s; an application's tool is an ordinary request to the application itself,
+# so it gets the same budget rather than the model's 300 s.
+_APP_TOOL_TIMEOUT = float(getenv('APP_TOOL_TIMEOUT', 60))
+# What the callback presents so the application can tell *this layer* apart from
+# any other caller of the same URL. Sent as `Authorization: Bearer <value>`; the
+# caller's own `Authorization` is never forwarded, so an application can treat
+# this header as proof the request came from the layer. Unset means the callback
+# is presented without a credential, which is only safe when the URL is
+# reachable by nothing but this service.
+_APP_TOOL_TOKEN = getenv('APP_TOOL_TOKEN', '')
+# What the callback is told about *who* the tool is running for. The tool runs
+# inside the application, on the application's own data, so it cannot answer
+# correctly without knowing which of the application's users this turn belongs
+# to — and it must not have to trust a value the model or the prompt could
+# influence. So the user id this layer keyed the turn with (and nobody else) is
+# sent as a header, and the model's own arguments are sent only in the body, as
+# data. The application still authorizes: this header says which end user the
+# turn belongs to, not that the tool may do anything for them.
+_APP_TOOL_USER_HEADER = getenv('APP_TOOL_USER_HEADER', 'x-lmlayer-user')
 
 
 def searchResult(raw: dict, query: str, top: int) -> dict:
@@ -441,6 +556,207 @@ async def runTool(name: str, arguments: str) -> str:
     return dumps(await doTool(name, **loads(arguments)), separators=(',', ':'), ensure_ascii=False)
 
 
+def carriedMessages(messages: list[Message] | None) -> list[dict]:
+    """A caller's messages, marked so the last one can be rebuilt.
+
+    Two adjustments and nothing else: a `system` message is kept as a dict so
+    `_chat` can decide whether it replaces the deployment's prompt, and the
+    last message is marked `_last` because it is rebuilt with retrieval context
+    (and safety-scanned) rather than forwarded as the caller wrote it. Other
+    messages — including `assistant` turns with `tool_calls` and the matching
+    `tool` results — are passed as the caller sent them: a client that has just
+    finished its own tool round trip is replaying a shape this layer cannot
+    reconstruct for it.
+
+    Returns `[]` for an empty/absent list, so a caller with no history behaves
+    exactly as before.
+    """
+    kept = [dict(i) for i in messages or [] if isinstance(i, dict)]
+    if kept:
+        kept[-1] = {**kept[-1], '_last': True}
+    return kept
+
+
+# The OpenAI protocol allows a message's `content`, and a streamed delta's, to be
+# a string *or* a list of typed parts. This layer is text-only: it scans the
+# prompt with a regex, embeds it for retrieval, and rewrites the last message
+# with context, all of which want the text. A list used to reach `_SAFE_RE.sub`
+# unchanged and raise `TypeError` — measured on an ordinary turn whose `content`
+# was `[{"type": "text", "text": "Where is my order?"}]`, which the caller
+# received as a bare `500 text/plain` with nothing explaining it, and again on
+# the answer side when an upstream replied in the same legal shape. Text parts
+# are therefore flattened in order; any other part type is a named refusal
+# rather than a 500, and rather than a silent drop of a part the caller asked
+# for.
+_TEXT_PART_TYPES = frozenset({'text'})
+
+
+def contentText(content: object) -> tuple[str | None, list[str]]:
+    """Flatten a message or delta `content` to text, plus the types it cannot read.
+
+    Returns `(text, unusable)`. `text` is `None` when no content arrived at all,
+    so "no content" stays distinguishable from "empty text". A string passes
+    through unchanged: it is the shape nearly every client sends, and the only
+    one this layer used to accept.
+    """
+    if content is None:
+        return None, []
+    if isinstance(content, str):
+        return content, []
+    if not isinstance(content, list):
+        # A number, an object: the protocol allows neither, and guessing at one
+        # would be inventing content the caller never sent.
+        return None, [type(content).__name__]
+    text: list[str] = []
+    unusable: list[str] = []
+    for part in content:
+        kind = part.get('type') if isinstance(part, dict) else None
+        if kind in _TEXT_PART_TYPES and isinstance(part.get('text'), str):
+            text.append(part['text'])
+        else:
+            unusable.append(str(kind) if kind else type(part).__name__)
+    return ''.join(text), unusable
+
+
+def requestContentText(content: object) -> str:
+    """The text of a message this layer must read itself, or a `422`.
+
+    Raised only where the layer consumes the content: the turn's own user
+    message and a carried `system` prompt. An earlier message holding an image
+    part is forwarded as the caller wrote it (`CARRY_MESSAGES=carry`), so an
+    upstream that understands that part still receives it — refusing what this
+    layer does not read would reject a conversation it does not have to edit.
+    """
+    text, unusable = contentText(content)
+    if unusable:
+        raise HTTPException(422, 'unsupport: this deployment reads text only, and the message asks for content parts it cannot read: ' + ', '.join(unusable))
+    return text or ''
+
+
+def answerContentText(content: object) -> str:
+    """The text of an upstream answer, or a `502` if it is not text.
+
+    The request-side refusal has no counterpart here: the upstream is not the
+    caller, so an answer this layer cannot read is the upstream speaking a
+    protocol this deployment does not support, which is `upstream_unavailable`
+    — not a `422` blaming the person who called.
+    """
+    text, unusable = contentText(content)
+    if unusable:
+        raise HTTPException(502, 'upstream response invalid')
+    return text or ''
+
+
+def appToolDefects(tools: list | None) -> list[str]:
+    """Why each entry of a caller's `tools` list cannot be used, by index.
+
+    `appTools()` drops what it cannot dispatch, and the refusal in `_chat` is
+    derived from what *survived* that filter. So a list that normalized to
+    nothing - `[{"type": "retrieval", ...}]`, or a function entry with no
+    string `name` - looked exactly like "this request sent no tools" and the
+    turn ran, unbilled for nothing, having silently discarded what the caller
+    asked for. That is the shape this path exists to remove, so a non-empty
+    list that cannot be used in full is now refused instead, and the refusal
+    names each bad index and why.
+    """
+    reasons = []
+    for index, tool in enumerate(tools or []):
+        if not isinstance(tool, dict):
+            reasons.append(f'#{index}: not an object')
+        elif tool.get('type', 'function') != 'function':
+            reasons.append(f'#{index}: type {str(tool.get("type"))!r} is not callable by this layer')
+        elif not isinstance(function := tool.get('function'), dict):
+            reasons.append(f'#{index}: no `function` object')
+        elif not isinstance(name := function.get('name'), str) or not name:
+            reasons.append(f'#{index}: no string `function.name`')
+    return reasons
+
+
+def appToolNames(tools: list | None) -> list[str]:
+    """The names in a caller's `tools` list, in order, ignoring anything malformed.
+
+    Used both to refuse a caller whose tools cannot run and to tell an
+    application-tool call apart from one for this layer's own tools. A definition
+    without a `function.name` is not a function this layer can dispatch, so it is
+    not offered to the model either — forwarding a tool blindly would have the
+    model call something nothing can answer. Such an entry never reaches here
+    alone: `appToolDefects()` refuses the request first, so a list that loses an
+    entry is reported rather than quietly shortened.
+    """
+    names = []
+    for tool in tools or []:
+        name = ((tool or {}).get('function') or {}).get('name') if isinstance(tool, dict) else None
+        if isinstance(name, str) and name:
+            names.append(name)
+    return names
+
+
+def appTools(tools: list | None) -> list:
+    """A caller's tool definitions, normalized to the shape the model is offered.
+
+    Only `type: "function"` entries are kept: this layer cannot execute another
+    kind, and offering one would be a promise it cannot keep. The rest is passed
+    through as the caller wrote it, because the description and JSON schema are
+    the caller's contract with its own model.
+    """
+    kept = []
+    for tool in tools or []:
+        if not isinstance(tool, dict) or tool.get('type', 'function') != 'function':
+            continue
+        function = tool.get('function')
+        if not isinstance(function, dict) or not function.get('name'):
+            continue
+        kept.append({'type': 'function', 'function': function})
+    return kept
+
+
+async def runAppTool(name: str, arguments: str, userId: str) -> str:
+    """Run one of the calling application's tools and return its result text.
+
+    The call is one POST to `APP_TOOL_URL` with `{"name", "arguments"}`, where
+    `arguments` is the JSON string the model produced. The response body is
+    handed back to the model verbatim when it is JSON, and wrapped as
+    `{"result": <text>}` when it is not, so the model always receives something
+    it can read. A non-2xx answer, an unreachable endpoint, or a timeout is a
+    `tool_failed` result the model can answer around — the same shape a failing
+    `python` call gets — never an exception that ends the turn.
+
+    `arguments` is passed through as the model wrote it rather than parsed and
+    re-serialized: an application may accept a JSON object, a JSON string, or
+    nothing at all, and reparsing here would silently change its input.
+
+    The two headers are the callback's *identity* channel, kept apart from the
+    body on purpose: `APP_TOOL_TOKEN` proves the call came from this layer, and
+    `APP_TOOL_USER_HEADER` names the end user the turn was keyed with. Neither
+    is taken from the model's arguments, so a prompt cannot choose whose data a
+    tool reads. A tool that needs to authorize per user does it against that
+    header, exactly as it would against an authenticated request.
+    """
+    headers = {}
+    if _APP_TOOL_TOKEN:
+        headers['authorization'] = f'Bearer {_APP_TOOL_TOKEN}'
+    if _APP_TOOL_USER_HEADER:
+        headers[_APP_TOOL_USER_HEADER] = userId
+    try:
+        rsp = await CLIENT.post(
+            _APP_TOOL_URL,
+            json={'name': name, 'arguments': arguments},
+            headers=headers,
+            timeout=_APP_TOOL_TIMEOUT,
+        )
+    except HTTPError as exc:
+        return dumps({'code': 'tool_failed', 'error': type(exc).__name__, 'stdout': '', 'stderr': ''}, separators=(',', ':'))
+    if rsp.status_code >= 400:
+        # The status is the part an application can act on; the body may quote
+        # the application's own internals, so it is not forwarded to the model.
+        return dumps({'code': 'tool_failed', 'error': f'HTTP {rsp.status_code}', 'stdout': '', 'stderr': ''}, separators=(',', ':'))
+    text = rsp.text
+    try:
+        return dumps(loads(text), separators=(',', ':'), ensure_ascii=False)
+    except (JSONDecodeError, ValueError):
+        return dumps({'result': text}, separators=(',', ':'), ensure_ascii=False)
+
+
 def budgetGate(userId: str) -> Semaphore:
     """One-in-flight-turn gate for a user whose quota is finite.
 
@@ -480,23 +796,83 @@ async def _chat(userId: str, headers: dict[str, str], req: ChatRequest) -> Async
     retrieval-augmented generation (RAG), reranking, cost accounting, quota
     checks, and optional tool invocation.
     """
-    session = req.get('session', '')
+    session = sessionId(req.get('session'))
+    # The outer containers are checked before anything reads them. A client
+    # that sends `messages` as a string or a number, or `tools` as `7`/`true`,
+    # is making an ordinary shape mistake, and it used to reach `.get` in the
+    # code below (or `enumerate` in `appToolDefects`) and come back as a bare
+    # `500 text/plain` — the one answer an OpenAI client cannot read as an
+    # error. `messages: null`/absent stays the documented history read.
+    if (raw := req.get('messages')) is not None:
+        if not isinstance(raw, list):
+            raise HTTPException(422, "unsupport: `messages` must be a list of message objects, not " + type(raw).__name__)
+        if bad := [i for i, m in enumerate(raw) if not isinstance(m, dict)]:
+            raise HTTPException(422, f'unsupport: `messages` entries must be objects; #{bad[0]} is {type(raw[bad[0]]).__name__}')
+    if (rawTools := req.get('tools')) is not None and not isinstance(rawTools, list):
+        raise HTTPException(422, "unsupport: this deployment cannot use every tool in this request, so it will not drop the rest: `tools` must be a list, not " + type(rawTools).__name__)
+    # The three fields that are read as strings but were not checked: `model`
+    # indexes the model table, and `session`/`sessionFork` become ids. An
+    # object or list there is not a shape any client sends on purpose, and it
+    # used to answer a bare `500 text/plain` too — `model` by a `TypeError` on
+    # the table lookup, `session` by an unhashable dict key in `getMessages`.
+    # `sessionFork` was worse: it was `200`, with the fork thrown away in a
+    # background task, so the client saw success and no fork ever existed.
+    # The rule is containers only, not "must be a string": a number is still
+    # accepted (`7` is a usable id), and it was accepted before this too — the
+    # turn answered `200`. Refusing it would be a new restriction dressed as a
+    # fix, which is why C16 checks the `200` as well as the refusals.
+    if isinstance(modelValue := req.get('model'), (dict, list)):
+        raise HTTPException(422, "unsupport: `model` must be a string, not " + type(modelValue).__name__)
+    # `sessionId` turns an accepted number into the text the store keys on, so
+    # `7` and `"7"` are one conversation on both backends, and `null` is the
+    # unnamed one rather than a second conversation only the in-memory backend
+    # can reach. `model` is not coerced: it names a row in `MODEL`.
+    sessionFork = sessionId(req.get('sessionFork'), 'sessionFork')
+    if sessionFork and sessionFork == session:
+        # A fork of the session it is already in renames the copied rows into
+        # the same id, so the stored history doubles on every turn (measured:
+        # prompt 4 -> 8 messages, `used` 4 -> 8, billed, `200`) and the fork
+        # never exists as a separate session. Refused by name instead of run.
+        raise HTTPException(422, 'unsupport: `sessionFork` must name a session other than the one it forks')
     if not req.get('messages'):
+        # The history read: `messages: []` asks for the stored session rather
+        # than for a turn. It used to answer with no `request` field at all,
+        # so the one answer whose *whole content* is the store was also the one
+        # answer that did not say so. `used` is what came back here, and
+        # `messages` is 0 because nothing was forwarded.
+        stored = await getMessages(userId, session)
         yield Headers()
-        yield ChatResponse(choices=[], messages=sum(([Message(role=i.role, content=i.userMsg), Message(role='assistant', content=i.content)] for i in await getMessages(userId, session)), []))
+        rsp = ChatResponse(choices=[], messages=sum(([Message(role=i.role, content=i.userMsg), Message(role='assistant', content=i.content)] for i in stored), []))
+        rsp['request'] = {'messages': 0, 'used': 2 * len(stored), 'carried': False, 'history': True}
+        yield rsp
         return
     messages = await getMessages(userId, session)
-    if sessionFork := req.get('sessionFork'):
+    # What the request carried *besides* its last user message, which is the
+    # only message this layer forwards (`req['messages'][-1]`). Sessions are
+    # kept server-side here (`session`/`sessionFork`), so a caller's
+    # conversation comes from the store rather than from the body — but an
+    # ordinary OpenAI client's own `system` prompt and its client-side history
+    # were then dropped without a word, and a stateless SDK client that puts its
+    # instructions in `messages[0]` got a 200 and an answer produced without
+    # them, which no caller can tell from success. So the answer now says what
+    # it did: `request` reports how many messages arrived and how many were
+    # used, and `carried` says whether `CARRY_MESSAGES` kept the client's own.
+    requestCount = len(req['messages'])
+    copies = forkCopy(messages, sessionFork) if sessionFork else []
+    if sessionFork:
         session = sessionFork
-        # A fork of a session that has no history has nothing to copy. Calling
-        # `addMessages()` with zero arguments raised `IndexError` inside a
-        # background task, which is swallowed: the caller got a 200 and the
-        # fork silently never existed.
-        for i in messages:
-            i.session = sessionFork
-        if messages:
-            spawn(addMessages(*messages))
-    userMsg = _SAFE_RE.sub('', req['messages'][-1].get('content') or '')
+    # Both sides of the prompt this layer reads itself are checked here, before
+    # the model, the quota, the embedding call or any upstream slot: the turn's
+    # own message and a carried `system`. The `system` check used to sit where
+    # the head is assembled, *after* retrieval, so a request whose own message
+    # was readable but whose `system` was not was refused `422` after an
+    # embedding call had already run and been billed (measured 1000 -> 997). A
+    # refusal that bills is not a refusal the docs can call free.
+    userMsg = _SAFE_RE.sub('', requestContentText(req['messages'][-1].get('content')))
+    if _CARRY:
+        for i in carriedMessages(req['messages']):
+            if str(i.get('role') or '') == 'system':
+                requestContentText(i.get('content'))
     # `userMsg` is rewritten with retrieved context below; the session history
     # must keep the user's own words, otherwise every later turn replays the
     # previous turn's retrieval block as if the user had typed it.
@@ -511,6 +887,26 @@ async def _chat(userId: str, headers: dict[str, str], req: ChatRequest) -> Async
     model = req.get('model', next((i for i, j in MODEL.items()if j.get('chat', True)), ''))
     if model not in MODEL:
         raise HTTPException(422, 'unsupport')
+    # The application's own tool definitions, validated before any spend. An
+    # OpenAI client sends `tools` and expects the model to be able to call
+    # them; discarding the list silently is the one answer a caller cannot
+    # detect, because the turn succeeds and the answer simply ignores the
+    # functions it offered. Two cases are refused instead: a deployment with no
+    # `APP_TOOL_URL`, which has no way to run them, and a definition whose name
+    # is also one of this layer's own tools, where dispatch would be ambiguous.
+    callerTools = appTools(req.get('tools'))
+    callerNames = appToolNames(callerTools)
+    if defects := appToolDefects(req.get('tools')):
+        raise HTTPException(422, 'unsupport: this deployment cannot use every tool in this request, so it will not drop the rest: ' + '; '.join(defects))
+    if callerNames and not _APP_TOOL_URL:
+        raise HTTPException(422, 'unsupport: this deployment runs no application tools (set APP_TOOL_URL), so the `tools` in this request cannot be called')
+    if collision := [i for i in callerNames if i in toolTable()]:
+        raise HTTPException(422, f'unsupport: tool name(s) already provided by this deployment: {", ".join(collision)}')
+    # Only names the application declared can be dispatched to it. A model can
+    # invent a name; `runAppTool` must not become an open call to the
+    # application with an arbitrary method name, which is the same authorization
+    # rule `toolTable()` enforces for this layer's own tools.
+    appNames = frozenset(callerNames)
     user = await ensureUser(userId)
     if not hasQuota(user):
         raise HTTPException(422, 'no quota')
@@ -579,18 +975,60 @@ async def _chat(userId: str, headers: dict[str, str], req: ChatRequest) -> Async
     url = max([i for i, j in MODEL[model]['instances'].items()if j], key=lambda i: _STICK.get((model, i, userId, session), 0)+MODEL[model]['instances'][i])
     MODEL[model]['instances'][url] -= 1
     try:
-        req['messages'] = [Message(role='system', content=MODEL[model].get('prompt', _PROMPT))] + sum(([Message(role=i.role, content=i.userMsg), Message(role='assistant', content=i.content)]for i in messages), []) + [{'role': 'user', 'content': userMsg}]
+        carried = carriedMessages(req['messages']) if _CARRY else []
+        # A caller's own `system` message wins over the deployment's when it is
+        # carried: the client that wrote it is the one that knows its
+        # instructions, and two system messages in one prompt is a shape models
+        # handle inconsistently. Without `CARRY_MESSAGES` the deployment's
+        # prompt is the only one, as before.
+        systems = [i for i in carried if str(i.get('role') or '') == 'system']
+        if systems:
+            head = [{'role': 'system', 'content': '\n\n'.join(requestContentText(i.get('content')) for i in systems)}]
+        else:
+            head = [Message(role='system', content=MODEL[model].get('prompt', _PROMPT))]
+        body = [i for i in carried if str(i.get('role') or '') != 'system' and not i.get('_last')]
+        # The store and the client are two copies of one conversation, and only
+        # one of them may reach the prompt. Measured before this rule: a
+        # stateless client that replayed its own turn sent `Where is my order? /
+        # ok / A-42.`, the store held the same first exchange, and the upstream
+        # received `user/assistant/user/assistant/user` with the first exchange
+        # twice. So a caller that sends more than its last message is taken to
+        # be authoritative — it holds the conversation, this layer holds the
+        # turn's own memory for the tool round trip — and the stored history is
+        # not added as well. A caller that sends one message (the ordinary
+        # OpenAI client, and what `carry` gives a stateless SDK user) still gets
+        # the session replayed, which is the feature this layer exists for.
+        history = body if body else sum(([Message(role=i.role, content=i.userMsg), Message(role='assistant', content=i.content)]for i in messages), [])
+        req['messages'] = head + history + [{'role': 'user', 'content': userMsg}]
+        # Counted from the assembled request, not from a formula: two previous
+        # attempts to compute it reported numbers that disagreed with what the
+        # upstream actually received, and a disclosure that is off by one is
+        # worse than none. This is the size of the first prompt of the turn;
+        # tool iterations append to it afterwards.
+        usedCount = len(req['messages'])
         # Exactly what `runTool` will authorize, and nothing else. `search`
         # appears here only when `SEARCH_URL` is set, so an unconfigured
         # deployment never advertises a tool that cannot work.
-        req['tools'] = list(toolTable().values())
+        # The application's tools come first so a caller reading the advertised
+        # list sees its own functions before this deployment's; both are
+        # callable, and only names in this list are dispatched (see `_chat`).
+        req['tools'] = callerTools + list(toolTable().values())
         while True:
             rsp: ChatResponse = ChatResponse(choices=[])
-            # The tool call this iteration asked for. `id` is not optional: a
-            # strict OpenAI-shaped server rejects the `tool` message that answers
-            # it without a matching `tool_call_id`, which turned an ordinary tool
-            # turn into a 500 on such a server.
-            call = {'id': '', 'name': '', 'arguments': ''}
+            # The tool calls this iteration asked for, in the order the
+            # upstream sent them, each `{'id', 'name', 'arguments'}`. `id` is
+            # not optional: a strict OpenAI-shaped server rejects the `tool`
+            # message that answers it without a matching `tool_call_id`, which
+            # turned an ordinary tool turn into a 500 on such a server.
+            #
+            # A list rather than one call because an OpenAI client gets
+            # parallel tool calls by default (`parallel_tool_calls: true`),
+            # and the model asks for several in one iteration whenever the
+            # functions are independent. Keeping only the first and
+            # concatenating the rest into it — name `lookup_orderlookup_city`
+            # — made an ordinary two-call turn answer `tool_failed` with every
+            # tool in the request unused, on a `200`.
+            calls: list[dict] = []
             # The terminal frame of this iteration, held back until the loop
             # knows whether the turn continues. A client stops reading at the
             # first terminal frame, so forwarding a `tool_calls` frame (or a
@@ -663,8 +1101,41 @@ async def _chat(userId: str, headers: dict[str, str], req: ChatRequest) -> Async
                             rsp: ChatResponse = sse.json()
                             choice = (rsp.get('choices') or [{}])[0]
                             message = choice.get('delta') or {}
-                            reasoning_content += message.get('reasoning_content') or ''
-                            piece = message.get('content') or ''
+                            # The same list-of-parts shape reaches
+                            # `reasoning_content` too: an upstream that answers
+                            # its thinking in parts raised `TypeError` out of
+                            # this loop and reached the caller as
+                            # `upstream stream failed: TypeError`, publishing a
+                            # host class name — the exact defect the content
+                            # fix removed one field over. Flattened the same
+                            # way; an unreadable part is the same 502.
+                            think, unusable = contentText(message.get('reasoning_content'))
+                            if unusable:
+                                raise HTTPException(502, 'upstream response invalid')
+                            reasoning_content += think or ''
+                            if 'reasoning_content' in message:
+                                # Two exits forward a frame: the content branch
+                                # rebuilds the delta from `message`, and the
+                                # "empty" branch yields `rsp` unchanged. Writing
+                                # only `message` left the second one publishing
+                                # the raw list, and a reasoning-only delta has no
+                                # content, so that is the branch it takes.
+                                message['reasoning_content'] = think or ''
+                                rsp['choices'][0]['delta'] = message
+                            # A delta's content can be a list of parts too. It
+                            # used to be taken as text, so a `[{type: text}]`
+                            # answer raised `TypeError` out of the loop and
+                            # reached the client as `finish_reason: error` with a
+                            # type name in the message — measured, and neither a
+                            # readable answer nor a legible refusal. Text parts
+                            # are flattened here; a part this layer cannot read
+                            # is the upstream speaking a protocol it does not
+                            # support, which `failureChunk` reports as
+                            # `upstream_unavailable` with no charge.
+                            piece, unusable = contentText(message.get('content'))
+                            if unusable:
+                                raise HTTPException(502, 'upstream response invalid')
+                            piece = piece or ''
                             if piece:
                                 raw += piece
                                 content = _SAFE_RE.sub('', raw)
@@ -698,11 +1169,37 @@ async def _chat(userId: str, headers: dict[str, str], req: ChatRequest) -> Async
                                     yield {**rsp, 'choices': [{**choice, 'delta': {**message, 'content': settled[forwarded:clear]}}]}
                                     forwarded = clear
                             if tool_calls := message.get('tool_calls'):
+                                # Deltas are fragments, not calls: the name and
+                                # arguments of one call arrive split across
+                                # frames, and several calls interleave. `index`
+                                # says which call a fragment belongs to, so it
+                                # is the key. Appending to one accumulator
+                                # merged two parallel calls into the name
+                                # `lookup_orderlookup_city` and dispatched
+                                # nothing at all.
                                 for piece in tool_calls:
-                                    call['id'] = piece.get('id') or call['id']
+                                    if not isinstance(piece, dict):
+                                        continue
+                                    # `index` is numbered from 0 in the order
+                                    # the calls were introduced, so a slot is
+                                    # made for the gaps too: a filler call keeps
+                                    # the numbering the upstream used, and it is
+                                    # dropped below for having no name.
+                                    slot = piece.get('index')
+                                    if not isinstance(slot, int) or slot < 0:
+                                        slot = len(calls)
+                                    # An upstream that reuses one index for
+                                    # unrelated fragments would merge them; the
+                                    # OpenAI protocol does not, and a name built
+                                    # from two calls is exactly the failure this
+                                    # change removes.
+                                    while len(calls) <= slot:
+                                        calls.append({'id': '', 'name': '', 'arguments': ''})
+                                    entry = calls[slot]
+                                    entry['id'] = piece.get('id') or entry['id']
                                     function = piece.get('function') or {}
-                                    call['name'] += function.get('name') or ''
-                                    call['arguments'] += function.get('arguments') or ''
+                                    entry['name'] += function.get('name') or ''
+                                    entry['arguments'] += function.get('arguments') or ''
                             if rsp.get('usage'):
                                 # Metering, from whichever frame carried it. The
                                 # `include_usage` convention sends it in its own
@@ -767,11 +1264,11 @@ async def _chat(userId: str, headers: dict[str, str], req: ChatRequest) -> Async
                         # rejected when the operator's endpoint was down.
                         refused = exc.status_code == 422 and str(exc.detail) == 'unsafe'
                 if logFull():
-                    print(reasoning_content, content, call['name'], call['arguments'])
+                    print(reasoning_content, content, calls)
                 elif not logOff():
                     print(f"answer: chars={len(content)} reasoning={len(reasoning_content)} "
-                          f"tool={call['name'] or '-'} args={len(call['arguments'])}")
-                if aborted is None and pending is None and not call['name']:
+                          f"tools={len(calls) or '-'} args={sum(len(i['arguments']) for i in calls)}")
+                if aborted is None and pending is None and not any(i['name'] for i in calls):
                     # No frame ever finished the answer. Whether some text or
                     # usage arrived first is irrelevant to that: a `stop` is the
                     # upstream's own statement that the answer is complete, and
@@ -833,7 +1330,14 @@ async def _chat(userId: str, headers: dict[str, str], req: ChatRequest) -> Async
                     print(rsp)
                 elif not logOff():
                     print('answer:', summarize(rsp))
-                reasoning_content = message.get('reasoning_content', '')
+                # Flattened for the same reason as the streamed path (see the
+                # note there). On this path the list used to be handed back to
+                # the caller verbatim and stored as a list in a string column,
+                # so the answer looked like success while its thinking field was
+                # a type this layer does not promise.
+                reasoning_content = answerContentText(message.get('reasoning_content')) if message.get('reasoning_content') is not None else ''
+                if message.get('reasoning_content') is not None:
+                    message['reasoning_content'] = reasoning_content
                 # Scrubbing the answer means putting the scrubbed text back into
                 # the reply, not only into the copy this layer keeps. The two
                 # used to diverge on a JSON turn: `content` was scrubbed for the
@@ -842,16 +1346,40 @@ async def _chat(userId: str, headers: dict[str, str], req: ChatRequest) -> Async
                 # README promised the answer was rewritten. The streamed path had
                 # the same class of bug from the other direction (a match split
                 # across deltas); both are covered by S10 now.
-                content = _SAFE_RE.sub('', message.get('content') or '')
+                # The same shape on the JSON path, where it was a bare 500 that
+                # the caller could not read as anything. `answerContentText`
+                # returns the text for the legal parts shape and refuses the
+                # rest as `502 upstream response invalid`, before the charge.
+                rawContent = answerContentText(message.get('content'))
+                content = _SAFE_RE.sub('', rawContent)
                 if message.get('content') is not None:
                     message['content'] = content
                 await safeChk(content)
                 if tool_calls := message.get('tool_calls'):
-                    call = {
-                        'id': tool_calls[0].get('id') or '',
-                        'name': tool_calls[0]['function']['name'],
-                        'arguments': tool_calls[0]['function']['arguments'],
-                    }
+                    # Every call in the answer, not only `[0]`. A call without
+                    # a `function.name` is dropped: it names nothing this
+                    # layer can dispatch, and answering it would invent a
+                    # exchange the model never asked for.
+                    calls = [{
+                        'id': tool.get('id') or '',
+                        'name': function.get('name') or '',
+                        'arguments': function.get('arguments') or '',
+                    } for tool in tool_calls if isinstance(tool, dict)
+                        and isinstance(function := tool.get('function'), dict) and function.get('name')]
+                    if not calls:
+                        # A `tool_calls` answer with nothing usable in it names
+                        # no function, so this turn has no answer and nothing
+                        # to run: that is a `MODEL` that does not speak the
+                        # protocol, the same class as one answering with a web
+                        # page. Refused before the charge, like the parse
+                        # failure above.
+                        raise HTTPException(502, 'upstream response invalid')
+            # A streamed fragment can open a slot and never name it — the empty
+            # frames some upstreams send between real ones. Such a call cannot
+            # be run and must not be listed on the assistant message either: a
+            # continuation that names a call without answering it is rejected
+            # by a strict upstream.
+            calls = [i for i in calls if i['name']]
             # A streamed turn keeps its metering in `usage`/`pending`, since the
             # frame that finished the answer need not be the frame that carried
             # the counts. The JSON path has both on the same object.
@@ -864,54 +1392,80 @@ async def _chat(userId: str, headers: dict[str, str], req: ChatRequest) -> Async
             await charge(userId, cost)
             totalCost += cost
             rsp['cost'] = totalCost
-            if call['name']:
-                try:
-                    userMsg = await runTool(call['name'], call['arguments'])
-                except Exception as exc:  # noqa: BLE001
-                    # A tool that could not run is a result the model must see,
-                    # not an exception that ends the turn: it can answer without
-                    # that tool, and the caller is told in the same shape a
-                    # failed search uses. The detail is the exception's *class*,
-                    # never `format_exc()`: a traceback quotes the host's paths
-                    # and the command line, which is exactly what a tool should
-                    # not hand to a model the caller is talking to.
-                    print('tool failed:', call['name'], type(exc).__name__)
-                    userMsg = dumps(
-                        {'code': 'tool_failed', 'error': type(exc).__name__, 'stdout': '', 'stderr': ''},
-                        separators=(',', ':'),
-                    )
-                if call['name'] == 'search' and not searchInfo:
-                    # A search answer is only attributable if the caller can see
-                    # where it came from. The tool result is what the model
-                    # reads; this is what the *caller* receives. A degraded
-                    # search is reported as degraded, with no fabricated URL.
-                    try:
-                        found = loads(userMsg)
-                    except (JSONDecodeError, ValueError):
-                        found = {'query': '', 'results': [], 'sourced': False, 'degraded': True, 'error': 'unparsable tool result'}
-                    searchInfo = {'query': found.get('query', ''), 'sourced': bool(found.get('sourced'))}
-                    if found.get('degraded'):
-                        searchInfo['degraded'] = True
-                        searchInfo['error'] = found.get('error')
-                    searchSources = [{
-                        'document': i['url'],
-                        'text': i['snippet'],
-                        'score': None,
-                        'title': i['title'],
-                        'origin': 'search',
-                    }for i in found.get('results') or []]
-                # The assistant turn that asked, then the answering result. The
-                # protocol needs both, and the result must name the call.
+            if calls:
+                # The assistant turn that asked, once, naming every call — an
+                # OpenAI upstream rejects a continuation whose `tool` results do
+                # not each answer a call listed on the assistant message.
                 req['messages'].append(Message(
                     role='assistant',
                     content=message.get('content'),
                     tool_calls=[{
-                        'id': call['id'],
+                        'id': i['id'],
                         'type': 'function',
-                        'function': {'name': call['name'], 'arguments': call['arguments']},
-                    }],
+                        'function': {'name': i['name'], 'arguments': i['arguments']},
+                    } for i in calls],
                 ))
-                req['messages'].append(Message(role='tool', name=call['name'], tool_call_id=call['id'], content=userMsg))
+                # Then one result per call, in the model's order. A tool that
+                # could not run is a result the model must see, not an
+                # exception that ends the turn: it can answer around it, and
+                # the caller is told in the same shape a failed search uses.
+                # The detail is the exception's *class*, never `format_exc()`:
+                # a traceback quotes the host's paths and the command line,
+                # which is exactly what a tool must not hand to a model the
+                # caller is talking to.
+                for call in calls:
+                    try:
+                        # An application tool is the caller's own function: it
+                        # runs in the application, not here. Everything else is
+                        # this layer's, and `runTool` refuses anything not in
+                        # `TOOL`.
+                        if call['name'] in appNames:
+                            userMsg = await runAppTool(call['name'], call['arguments'], userId)
+                        else:
+                            userMsg = await runTool(call['name'], call['arguments'])
+                    except Exception as exc:  # noqa: BLE001
+                        print('tool failed:', call['name'], type(exc).__name__)
+                        userMsg = dumps(
+                            {'code': 'tool_failed', 'error': type(exc).__name__, 'stdout': '', 'stderr': ''},
+                            separators=(',', ':'),
+                        )
+                    if call['name'] == 'search' and 'search' not in appNames and not searchInfo:
+                        # A search answer is only attributable if the caller can
+                        # see where it came from. The tool result is what the
+                        # model reads; this is what the caller receives. A
+                        # degraded search is reported as degraded, with no
+                        # fabricated URL.
+                        # `search` here is this deployment's own tool, because a
+                        # caller tool named `search` is refused at admission
+                        # whenever `SEARCH_URL` is set and is excluded above when
+                        # it is not. The answer is still parsed defensively: a
+                        # JSON array is legal JSON and has no `.get`, and it used
+                        # to raise `AttributeError` here — after the charge, as a
+                        # bare 500 the caller could not read as an error.
+                        try:
+                            found = loads(userMsg)
+                        except (JSONDecodeError, ValueError):
+                            found = None
+                        if not isinstance(found, dict):
+                            found = {'query': '', 'results': [], 'sourced': False, 'degraded': True, 'error': 'unparsable tool result'}
+                        searchInfo = {'query': found.get('query', ''), 'sourced': bool(found.get('sourced'))}
+                        if found.get('degraded'):
+                            searchInfo['degraded'] = True
+                            searchInfo['error'] = found.get('error')
+                        searchSources = [{
+                            'document': str(i.get('url') or ''),
+                            'text': str(i.get('snippet') or ''),
+                            'score': None,
+                            'title': str(i.get('title') or ''),
+                            'origin': 'search',
+                        }for i in found.get('results') or [] if isinstance(i, dict)]
+                    req['messages'].append(Message(role='tool', name=call['name'], tool_call_id=call['id'], content=userMsg))
+                # A forced choice selects the first tool call, not every
+                # internal continuation. Once the result is in the prompt,
+                # let the model answer or choose a follow-up tool itself.
+                choice = req.get('tool_choice')
+                if choice == 'required' or (isinstance(choice, dict) and choice.get('type') == 'function'):
+                    req['tool_choice'] = 'auto'
                 continue
             # The turn is over. This is the only frame a caller sees as terminal,
             # and the only one carrying provenance.
@@ -920,7 +1474,7 @@ async def _chat(userId: str, headers: dict[str, str], req: ChatRequest) -> Async
             # exchange under whatever role the last message had (a `tool`
             # message), and replaying that history later produced a `tool`
             # message with no `tool_call_id`, which a strict upstream rejects.
-            spawn(addMessages(DbMessage(
+            exchange = DbMessage(
                 user=userId,
                 session=session,
                 role='user',
@@ -933,9 +1487,26 @@ async def _chat(userId: str, headers: dict[str, str], req: ChatRequest) -> Async
                 cost=cost,
                 prompt_ms=timings.get('prompt_ms', 0.),
                 predicted_ms=timings.get('predicted_ms', 0.),
-                tool=call['name'],
-                arguments=call['arguments'],
-            )))
+                # Several calls in one iteration are recorded as the
+                # comma-joined names, which is what the column held before for
+                # a single call. They are already in the assistant `tool_calls`
+                # message replayed above; this is the operator's view.
+                tool=', '.join(i['name'] for i in calls) if calls else '',
+                arguments=dumps([{'name': i['name'], 'arguments': i['arguments']} for i in calls], separators=(',', ':')) if len(calls) > 1 else (calls[0]['arguments'] if calls else ''),
+            )
+            # Persist the copied prefix and its new turn in one write. A
+            # separate task could commit the new turn ahead of its prefix.
+            spawn(addMessages(*copies, exchange))
+            # What the turn did with the request's own messages, once, on the
+            # frame the caller treats as terminal. `used` counts the messages
+            # this layer forwarded from the request body: 1 is the last user
+            # message alone (the default), more means the caller's own history
+            # came along, and a caller can compare it with what it sent. This
+            # is a disclosure, not a refusal: dropping the caller's history is
+            # the documented design when sessions are server-side, and a
+            # request is not wrong for assuming an OpenAI-shaped proxy replays
+            # it — it just has to be able to see that it did not.
+            requestInfo = {'messages': requestCount, 'used': usedCount, 'carried': bool(carried)}
             if req.get('stream'):
                 if pending is not None or retrieval is not None or searchInfo:
                     if pending is None:
@@ -944,6 +1515,7 @@ async def _chat(userId: str, headers: dict[str, str], req: ChatRequest) -> Async
                         # that strict OpenAI clients may reject.
                         pending = {'object': 'chat.completion.chunk', 'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}]}
                     pending['sources'] = sources + searchSources
+                    pending['request'] = requestInfo
                     if retrieval is not None:
                         pending['retrieval'] = retrieval
                     if searchInfo:
@@ -956,6 +1528,7 @@ async def _chat(userId: str, headers: dict[str, str], req: ChatRequest) -> Async
                         rsp['retrieval'] = retrieval
                     if searchInfo:
                         rsp['search'] = searchInfo
+                rsp['request'] = requestInfo
                 yield rsp
             break
     finally:

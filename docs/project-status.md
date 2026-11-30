@@ -11,6 +11,10 @@ that sits in front of any LLM server speaking the OpenAI API.
 
 ## Status
 
+### First application
+
+The [single-application path](first-application.md) is verified through the real HTTP entry point. It includes trusted application identity, named JSON and required SSE callbacks, isolated session forks, retrieval provenance and metered usage. PostgreSQL restart readback is covered for saved histories and balances. Repository-wide completion remains open. Deployment-specific gateway and container checks depend on the chosen environment.
+
 ### Client lifecycle and service logs
 
 The release above public base `d586e54` handles failures before and during a

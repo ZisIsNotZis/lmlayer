@@ -16,27 +16,29 @@ Most OpenAI-compatible servers expose a model. They do not give you the operatio
 
 ## Quick start
 
-Requirements: Python 3.11+ and at least one OpenAI-compatible upstream. PostgreSQL with pgvector is optional; when `DB` is not set, `lmlayer` uses an in-memory NumPy backend. Docker is only needed for the default `python`/`bash` tools.
+**Single application.** Start the proxy on loopback behind your app or gateway. The gateway authenticates the user and sets `x-user-id` to the verified identity. Enable only the routes and features the application uses. The quick start leaves deployment tools, lookup and application callbacks disabled. [Setup, options and replay](docs/first-application.md)
+
+Requirements: Python 3.11+ and at least one OpenAI-compatible upstream. PostgreSQL with pgvector is optional; when `DB` is not set, `lmlayer` uses an in-memory NumPy backend. Docker is needed if you opt into the deployment’s standard `python` or `bash` tools.
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-uvicorn app:app --host 0.0.0.0 --port 8000
+TOOL= SEARCH_URL= APP_TOOL_URL= uvicorn app:app --host 127.0.0.1 --port 8000
 ```
 
 The built-in default expects a chat server on `:8080`, an embeddings server on `:8081` and a reranker on `:8082`. Point them anywhere with `MODEL`:
 
 ```bash
 MODEL='{"qwen":{"cost":0,"instances":{"http://localhost:8080":1}},"qwenEmb":{"cost":0,"instances":{"http://localhost:8081":1},"embedding":true},"qwenRank":{"cost":0,"instances":{"http://localhost:8082":1},"rerank":true}}' \
-uvicorn app:app --host 0.0.0.0 --port 8000
+TOOL= SEARCH_URL= APP_TOOL_URL= uvicorn app:app --host 127.0.0.1 --port 8000
 ```
 
 **Have only a chat server?** List only that model. This is the smallest configuration that answers a request:
 
 ```bash
 MODEL='{"qwen":{"cost":0,"instances":{"http://localhost:8080":1}}}' \
-uvicorn app:app --host 0.0.0.0 --port 8000
+TOOL= SEARCH_URL= APP_TOOL_URL= uvicorn app:app --host 127.0.0.1 --port 8000
 ```
 
 Retrieval is on by default (`EMBEDDING=5`), so it is attempted on every turn. When nothing can serve it, the turn is still answered — without retrieved context — and the response says why: `"retrieval": {"degraded": true, "error": "NotConfigured"}` when no embedding model is listed, or `{"degraded": true, "error": "ConnectError"}` when one is listed but unreachable. Neither is a `500`. Set `EMBEDDING=0` to skip the attempt entirely.

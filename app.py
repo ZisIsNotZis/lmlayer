@@ -9,6 +9,7 @@ from fastapi.responses import StreamingResponse, JSONResponse
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from typing import AsyncIterable
+from re import compile, IGNORECASE
 from random import choice
 from math import isfinite, log
 import core
@@ -28,9 +29,42 @@ _ERROR_CODES = {
 }
 
 
+def errorCode(detail, status: int) -> tuple[str, int]:
+    """Map an `HTTPException` detail to `(code, status)`.
+
+    Two refusals are about the request rather than about a model: a caller that
+    sends `tools` this deployment cannot run, and a tool name this deployment
+    already owns. Both answer `422` with their own code so an integrating
+    application can tell them apart from `model_not_found`; before, every
+    unlisted detail was `proxy_error` and a caller could only read the message.
+    """
+    detail = str(detail)
+    if detail.startswith('unsupport: '):
+        if 'application tools' in detail or 'cannot use every tool' in detail:
+            return 'tools_unavailable', 422
+        if 'already provided' in detail:
+            return 'tool_name_conflict', 422
+        if any(rule in detail for rule in (
+            'must be a list', 'entries must be objects', 'must be a string, not', 'must not contain NUL',
+        )):
+            # An ordinary shape mistake, named so the client can fix it rather
+            # than decode `proxy_error` from a bare `500`.
+            return 'invalid_request', 422
+        if 'name a session other than' in detail:
+            return 'invalid_session_fork', 422
+        if 'reads text only' in detail:
+            # The OpenAI protocol lets a message carry image, audio or file
+            # parts; this deployment's prompt path (regex safety, embedding,
+            # context rewrite) reads text only. Naming it lets an integrating
+            # client fall back or narrow its request instead of decoding
+            # `proxy_error`.
+            return 'content_parts_unsupported', 422
+    return _ERROR_CODES.get(detail, ('proxy_error', status))
+
+
 @app.exception_handler(StarletteHTTPException)
 async def openai_error(req: Request, exc: StarletteHTTPException) -> JSONResponse:
-    code, status = _ERROR_CODES.get(str(exc.detail), ('proxy_error', exc.status_code))
+    code, status = errorCode(exc.detail, exc.status_code)
     return JSONResponse(
         {'error': {'message': str(exc.detail), 'type': 'invalid_request_error', 'code': code}},
         status,
@@ -70,6 +104,44 @@ def clean(headers) -> dict[str, str]:
     headers.pop('content-length', None)
     headers.pop('content-encoding', None)
     return headers
+
+
+# The caller's own headers that must not reach any other server. A caller
+# authenticating against *this* layer puts its credential in `Authorization`,
+# `Cookie`, `X-Api-Key` or a vendor header; before this, `clean()` forwarded
+# every caller header verbatim to the chat, embedding and rerank upstreams and
+# to the pass-through route. That leaks the application's own session token to
+# whatever model server is configured, which for a hosted model is a third
+# party. `x-user-id` is dropped for the same reason it is used: it is the
+# caller's claim about identity, and an upstream does not need it.
+_FORWARD_DROP = compile(
+    r'^(authorization|proxy-authorization|cookie|cookie2|set-cookie|x-api-key|api-key|'
+    r'x-user-id|x-auth-[^/]*|x-[^/]*-token|x-[^/]*-api-key|sec-.*|x-forwarded-.*|x-real-ip)$',
+    IGNORECASE,
+)
+# Dropped from the *response* so a caller cannot learn this layer's deployment
+# secrets (the host name of an internal model server, a gateway hint). The
+# caller's own body/headers are still passed through untouched.
+_REPLY_DROP = frozenset({'server', 'date', 'x-powered-by', 'via', 'connection', 'keep-alive', 'transfer-encoding', 'upgrade'})
+
+
+def forward(headers) -> dict[str, str]:
+    """Headers to send to an upstream: the request's, minus the caller's own
+    authentication and identity.
+
+    A layer that decides *who* the caller is (`x-user-id`) and what they may
+    spend must not also hand that caller's credential to a downstream service
+    it does not control. Nothing here is needed by an OpenAI-compatible
+    upstream; a deployment that needs to authenticate *to* its upstreams
+    configures that at the model server, which is where the credential
+    belongs.
+    """
+    return {k: v for k, v in clean(headers).items() if not _FORWARD_DROP.match(k)}
+
+
+def reply(headers) -> dict[str, str]:
+    """Headers from an upstream that a caller may see."""
+    return {k: v for k, v in clean(headers).items() if k.lower() not in _REPLY_DROP}
 
 
 async def sse(rsp: AsyncIterable) -> AsyncIterable[str]:
@@ -131,8 +203,8 @@ async def doChat(httpReq: Request) -> Response:
     The `x-user-id` header is used to identify the user.
     """
     req: ChatRequest = await httpReq.json()
-    response = chat(httpReq.headers.get('x-user-id', ''), clean(httpReq.headers), req)
-    headers = clean(await anext(response))
+    response = chat(httpReq.headers.get('x-user-id', ''), forward(httpReq.headers), req)
+    headers = reply(await anext(response))
     if req.get('stream'):
         return StreamingResponse(sse(response), 200, headers)
     try:
@@ -151,8 +223,8 @@ async def doEmbedding(httpReq: Request) -> JSONResponse:
 
     Delegates to `core.embedding` and returns the embedding response as JSON.
     """
-    headers, rsp = await embedding(httpReq.headers.get('x-user-id', ''), clean(httpReq.headers), await httpReq.json())
-    return JSONResponse(rsp, 200, clean(headers))
+    headers, rsp = await embedding(httpReq.headers.get('x-user-id', ''), forward(httpReq.headers), await httpReq.json())
+    return JSONResponse(rsp, 200, reply(headers))
 
 
 @app.post('/v1/rerank')
@@ -161,8 +233,8 @@ async def doRerank(httpReq: Request) -> JSONResponse:
 
     Delegates to `core.rerank` and returns the ranked results as JSON.
     """
-    headers, rsp = await rerank(httpReq.headers.get('x-user-id', ''), clean(httpReq.headers), await httpReq.json())
-    return JSONResponse(rsp, 200, clean(headers))
+    headers, rsp = await rerank(httpReq.headers.get('x-user-id', ''), forward(httpReq.headers), await httpReq.json())
+    return JSONResponse(rsp, 200, reply(headers))
 
 
 @app.get('/v1/usage')
@@ -187,11 +259,29 @@ async def usage(httpReq: Request) -> JSONResponse:
     })
 
 
+# Query-string names that are a caller's credential. OpenAI clients send
+# `?api_key=...` to their own gateway and Azure clients send
+# `?api-version=` (harmless) next to `?api-key=`. The header filter above
+# already drops these names as headers; without the same rule here the
+# application's key travelled to the model server in the URL, where it also
+# landed in the *upstream's* access log rather than only in transit. The rule
+# is by name, not by value, so a deployment that needs a query parameter for
+# routing keeps it under its own name.
+_QUERY_DROP = compile(
+    r'^(api[-_]?key|apikey|access[-_]?token|id[-_]?token|refresh[-_]?token|bearer|token|key|secret|'
+    r'password|passwd|auth|authorization|credential|credentials|x[-_]?api[-_]?key|x[-_]?user[-_]?id|'
+    r'code|signature|sig|session|sessionid|jwt)$',
+    IGNORECASE,
+)
+
+
 @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"])
 async def forward_unregistered_requests(req: Request, path: str) -> StreamingResponse:
     """Pass-through for any unregistered route to a downstream model instance.
 
-    Forwards the request method, path and body to a chosen model instance and streams back the response.
+    Forwards the request method, path and body to a chosen model instance and streams back the response,
+    with the caller's credentials removed from both the headers and the query string.
     """
-    rsp = await CLIENT.request(req.method, choice(list(choice(list(MODEL.values()))['instances']))+'/'+path, params=req.query_params, headers=clean(req.headers), content=await req.body())
-    return StreamingResponse(rsp.aiter_bytes(), rsp.status_code, clean(rsp.headers))
+    params = [(k, v) for k, v in req.query_params.multi_items() if not _QUERY_DROP.match(k)]
+    rsp = await CLIENT.request(req.method, choice(list(choice(list(MODEL.values()))['instances']))+'/'+path, params=params, headers=forward(req.headers), content=await req.body())
+    return StreamingResponse(rsp.aiter_bytes(), rsp.status_code, reply(rsp.headers))
