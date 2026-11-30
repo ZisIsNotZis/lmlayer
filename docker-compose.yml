@@ -2,15 +2,39 @@ services:
   db:
     image: pgvector/pgvector:pg18
     environment:
-      POSTGRES_USER: root
-      POSTGRES_PASSWORD: root
-      POSTGRES_DB: postgres
-    ports: ["5432:5432"]
-    volumes: ["pgdata:/var/lib/postgresql/data"]
+      POSTGRES_USER: lmlayer
+      POSTGRES_PASSWORD: ${PRIVATE_DB_PASSWORD:?Set PRIVATE_DB_PASSWORD in .env.private}
+      POSTGRES_DB: lmlayer
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, lmlayer, -d, lmlayer]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+    networks: [database]
+    volumes: [private-pg18:/var/lib/postgresql]
   lmlayer:
     build: .
-    env_file: [.env]
-    ports: ["8000:8000"]
-    depends_on: [db]
+    environment:
+      DB: postgresql+asyncpg://lmlayer:${PRIVATE_DB_PASSWORD:?Set PRIVATE_DB_PASSWORD in .env.private}@db:5432/lmlayer
+      MODEL: ${MODEL:?Set MODEL in .env.private}
+      DEFAULT_QUOTA: ${DEFAULT_QUOTA:-100}
+      EMBEDDING: "0"
+      TOOL: ""
+      SEARCH_URL: ""
+      APP_TOOL_URL: ${APP_TOOL_URL:-}
+      APP_TOOL_TOKEN: ${APP_TOOL_TOKEN:-}
+      APP_TOOL_USER_HEADER: ${APP_TOOL_USER_HEADER:-x-lmlayer-user}
+      LOG_BODY: ${LOG_BODY:-markers}
+    depends_on:
+      db:
+        condition: service_healthy
+    stop_grace_period: 40s
+    restart: unless-stopped
+    networks: [database, application]
+networks:
+  database:
+    internal: true
+  application:
 volumes:
-  pgdata:
+  private-pg18:

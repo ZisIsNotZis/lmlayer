@@ -35,3 +35,5 @@ python tests/application_gateway.py
 ```
 
 The example forwards only chat and usage over a private Unix socket, replaces the clients' identity hint with the verified account, and relays SSE without waiting for the whole response. The order callback checks the layer token and looks up each order in the named user's scope. The two accounts use the same session ID but see different histories and balances. See the [gateway replay and its limits](evidence/application-gateway.md). Use your own authentication and order authorization in production; container networking and ingress are not verified by this replay.
+
+For the verified host startup and PostgreSQL restart path, see [Deploy one private application](private-deployment.md).

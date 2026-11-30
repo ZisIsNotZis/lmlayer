@@ -1,0 +1,10 @@
+*
+!Dockerfile
+!requirements.txt
+!app.py
+!core.py
+!tool.py
+!util.py
+!private_deploy.py
+!db/
+!db/*.py

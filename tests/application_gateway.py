@@ -143,6 +143,64 @@ def gateway_for(proxy):
 
 
 
+@asynccontextmanager
+async def authenticated_gateway(path):
+    async with httpx.AsyncClient(
+        base_url="http://lmlayer", transport=httpx.AsyncHTTPTransport(uds=path),
+        trust_env=False, timeout=6,
+    ) as proxy, serve(gateway_for(proxy)) as url, httpx.AsyncClient(trust_env=False, timeout=6) as http:
+        # Both clients send the same ordinary legacy hint. Only their login differs.
+        hint = {"x-user-id": "legacy-default"}
+        clients = [AsyncOpenAI(base_url=url + "/v1", api_key=token, http_client=http,
+                               default_headers=hint, max_retries=0) for token in ACCOUNTS]
+        yield url, http, hint, clients
+
+
+async def write_turns(clients, executions, choices, content_seen):
+    alice, bob = clients
+
+    async def turn(client, order, stream=False):
+        res = await client.chat.completions.create(
+            model="fake", messages=[{"role": "user", "content": f"Look up order {order}."}],
+            extra_body={"session": "orders"}, tools=[DEFINITION],
+            tool_choice="required" if stream else NAMED, stream=stream,
+            **({"stream_options": {"include_usage": True}} if stream else {}),
+        )
+        if not stream:
+            assert res.choices[0].finish_reason == "stop"
+            return res.choices[0].message.content
+        async with res:
+            chunks = []
+            async for chunk in res:
+                chunks.append(chunk)
+                if any(item.delta.content for item in chunk.choices):
+                    content_seen.set()
+        items = [item for chunk in chunks for item in chunk.choices]
+        assert [item.finish_reason for item in items if item.finish_reason] == ["stop"]
+        return "".join(item.delta.content or "" for item in items)
+
+    assert await turn(alice, "A-42") == "Order ready."
+    assert await turn(bob, "B-17", stream=True) == SHIPPED_REPLY
+    assert await turn(bob, "A-42") == "Order unavailable."
+    assert executions == [("alice", "A-42", "ready"), ("bob", "B-17", "shipped"),
+                          ("bob", "A-42", "unavailable")], executions
+    assert choices == [NAMED, "auto", "required", "auto", NAMED, "auto"], choices
+    print("PASS authenticated JSON and SSE: unbuffered SSE, one callback per turn, order scope enforced")
+
+
+async def read_state(url, http, hint, clients, executions, choices):
+    expected = [("alice", ["Look up order A-42."], 86),
+                ("bob", ["Look up order B-17.", "Look up order A-42."], 72)]
+    for client, (user, texts, quota) in zip(clients, expected, strict=True):
+        history = await client.chat.completions.create(model="fake", messages=[], extra_body={"session": "orders"})
+        assert [m["content"] for m in history.messages if m["role"] == "user"] == texts
+        rsp = await http.get(url + "/v1/usage", headers={**hint, "authorization": f"Bearer {client.api_key}"})
+        usage = rsp.raise_for_status().json()
+        assert (usage["user"], usage["quota"]) == (user, quota), usage
+    assert len(choices) == 6 and len(executions) == 3  # free history and usage reads
+    print("PASS same client identity hint and session ID: separate histories and balances (86, 72)")
+
+
 async def main():
     model, callback, executions, choices, content_seen = synthetic_services()
     async with serve(model) as backend, serve(callback) as callback_url:
@@ -151,58 +209,9 @@ async def main():
         os.environ["APP_TOOL_TOKEN"] = TOKEN
         from app import app
 
-        async with private_proxy(app) as path, httpx.AsyncClient(
-            base_url="http://lmlayer", transport=httpx.AsyncHTTPTransport(uds=path),
-            trust_env=False, timeout=6,
-        ) as proxy, serve(gateway_for(proxy)) as url, httpx.AsyncClient(
-            trust_env=False, timeout=6,
-        ) as http:
-            # Both clients send the same ordinary legacy hint. Only their login differs.
-            hint = {"x-user-id": "legacy-default"}
-            alice, bob = [AsyncOpenAI(base_url=url + "/v1", api_key=token, http_client=http,
-                                      default_headers=hint, max_retries=0) for token in ACCOUNTS]
-
-            async def turn(client, order, stream=False):
-                res = await client.chat.completions.create(
-                    model="fake", messages=[{"role": "user", "content": f"Look up order {order}."}],
-                    extra_body={"session": "orders"}, tools=[DEFINITION],
-                    tool_choice="required" if stream else NAMED, stream=stream,
-                    **({"stream_options": {"include_usage": True}} if stream else {}),
-                )
-                if not stream:
-                    assert res.choices[0].finish_reason == "stop"
-                    return res.choices[0].message.content
-                async with res:
-                    chunks = []
-                    async for chunk in res:
-                        chunks.append(chunk)
-                        if any(item.delta.content for item in chunk.choices):
-                            content_seen.set()
-                items = [item for chunk in chunks for item in chunk.choices]
-                assert [item.finish_reason for item in items if item.finish_reason] == ["stop"]
-                return "".join(item.delta.content or "" for item in items)
-
-            assert await turn(alice, "A-42") == "Order ready."
-            assert await turn(bob, "B-17", stream=True) == SHIPPED_REPLY
-            # An ordinary lookup of an unavailable reference gets no order information.
-            assert await turn(bob, "A-42") == "Order unavailable."
-            assert executions == [("alice", "A-42", "ready"), ("bob", "B-17", "shipped"),
-                                  ("bob", "A-42", "unavailable")], executions
-            assert choices == [NAMED, "auto", "required", "auto", NAMED, "auto"], choices
-            print("PASS authenticated JSON and SSE: unbuffered SSE, one callback per turn, order scope enforced")
-
-            for client, expected_texts, expected_quota in (
-                (alice, ["Look up order A-42."], 86),
-                (bob, ["Look up order B-17.", "Look up order A-42."], 72),
-            ):
-                history = await client.chat.completions.create(
-                    model="fake", messages=[], extra_body={"session": "orders"})
-                assert [m["content"] for m in history.messages if m["role"] == "user"] == expected_texts
-                rsp = await http.get(url + "/v1/usage", headers={**hint, "authorization": f"Bearer {client.api_key}"})
-                assert rsp.raise_for_status().json()["quota"] == expected_quota
-            assert len(choices) == 6 and len(executions) == 3  # free history and usage reads
-            print("PASS same client identity hint and session ID: separate histories and balances (86, 72)")
-
+        async with private_proxy(app) as path, authenticated_gateway(path) as gateway:
+            await write_turns(gateway[-1], executions, choices, content_seen)
+            await read_state(*gateway, executions, choices)
 
 if __name__ == "__main__":
     root = Path(__file__).resolve().parents[1]

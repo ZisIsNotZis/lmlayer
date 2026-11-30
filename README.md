@@ -16,6 +16,8 @@ Most OpenAI-compatible servers expose a model. They do not give you the operatio
 
 ## Quick start
 
+For a private application that needs PostgreSQL persistence, start with the [deployment guide](docs/private-deployment.md) or [中文部署说明](docs/private-deployment.zh-CN.md). The POSIX host procedure has an offline replay; the Compose variant is pending an engine run.
+
 **Single application.** Start the proxy on loopback behind your app or gateway. The gateway authenticates the user and sets `x-user-id` to the verified identity. Enable only the routes and features the application uses. The quick start leaves deployment tools, lookup and application callbacks disabled. [Setup, options and replay](docs/first-application.md)
 
 Requirements: Python 3.11+ and at least one OpenAI-compatible upstream. PostgreSQL with pgvector is optional; when `DB` is not set, `lmlayer` uses an in-memory NumPy backend. Docker is needed if you opt into the deployment’s standard `python` or `bash` tools.
