@@ -25,3 +25,13 @@ DB= python tests/session_fork.py
 The callback replay checks verified identity and one ordinary order lookup in both reply modes, then reconciles 28 fixture tokens. The client regression checks disconnect recovery, retrieval provenance, balance changes and metadata-only default logs. The session replay checks source and copied histories, two account balances and readback. For a restart check, point `DB` at a disposable loopback PostgreSQL with pgvector, run `python tests/session_fork.py`, restart that test database, then use `python tests/session_fork.py read` with the same database. The replay expects its own clean test database.
 
 These results cover one private application and the verified local storage paths. [Current project status](project-status.md) records the remaining deployment verification.
+
+## Verify the gateway path
+
+The direct checks above do not authenticate users. To replay an authenticated application gateway with two already-signed-in synthetic users on POSIX, run:
+
+```sh
+python tests/application_gateway.py
+```
+
+The example forwards only chat and usage over a private Unix socket, replaces the clients' identity hint with the verified account, and relays SSE without waiting for the whole response. The order callback checks the layer token and looks up each order in the named user's scope. The two accounts use the same session ID but see different histories and balances. See the [gateway replay and its limits](evidence/application-gateway.md). Use your own authentication and order authorization in production; container networking and ingress are not verified by this replay.
